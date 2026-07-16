@@ -1,3 +1,10 @@
 build/*
 !build/JAWBONE.uf2
 CMakeCache.txt
+build/
+*.elf
+*.bin
+*.hex
+*.uf2
+*.map
+.vscode/

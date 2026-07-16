@@ -294,6 +294,7 @@ int main()
 		
 				handle_LED(pWB->_txSched.led_mode); 
 				sleep_ms(50); 
+				}
 		DoLogPrint(); 	
 	}
 }
