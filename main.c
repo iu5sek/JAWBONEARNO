@@ -88,8 +88,8 @@ const uint32_t freqs[14] =   							//A:LF,B:MF,C:160,D:80,E:60,F:40,G:30,H:20,I
 #define ALT_HIGH_THRESHOLD_M    7000.0f
 #define ALT_LOW_THRESHOLD_M     3000.0f
 #define STATIONARY_WINDOW_US    (2ULL * 24ULL * 3600ULL * 1000000ULL)  // 2 giorni di fermo accumulato
-#define GPS_NOFIX_FALLBACK_US   (3ULL * 3600ULL * 1000000ULL)          // 3 ore senza fix accumulate
 #define STATIONARY_MOVE_M       100.0f
+#define GPS_NOFIX_FALLBACK_US   (3ULL * 3600ULL * 1000000ULL)          // 3 ore senza fix accumulate
 #define MISSION_SCRATCH_MAGIC   0x5742u   // nei 16 bit alti di watchdog_hw->scratch[3]
 
 /* Area flash dello stato missione: settori 321..324 (fuori da programma 0..63,
@@ -117,10 +117,12 @@ typedef struct __attribute__((packed)) {
     int32_t  anchor_lon_100k;
     uint32_t anchor_accum_s;
     uint32_t nofix_accum_s;
+    int32_t  last_lat_100k;     // ultima posizione valida
+    int32_t  last_lon_100k;
     uint32_t crc;               // CRC32 dei byte precedenti
 } MissionRecord;
 
-_Static_assert(sizeof(MissionRecord) == 32, "MissionRecord deve essere 32 byte");
+_Static_assert(sizeof(MissionRecord) == 40, "MissionRecord deve essere 40 byte");
 
 /*
  * Stato della guardia.
@@ -144,6 +146,11 @@ typedef struct {
 } MissionGuardState;
 
 static MissionGuardState g_mission = {0};
+uint8_t g_fallback_tx_ok = 0;   /* letto da WSPRbeacon.c: trasmissione in fallback Vinci */
+/* Ultima posizione valida (RAM). Parte da Vinci: resta Vinci finche' non c'e' mai stato un fix dopo l'accensione. */
+static int32_t g_last_lat_100k = (int32_t)VINCI_LAT_100K;
+static int32_t g_last_lon_100k = (int32_t)VINCI_LON_100K;
+static uint8_t g_have_last = 0;   /* 1 dopo il primo fix mai avvenuto */
 static uint32_t g_mission_seq = 1;
 static uint32_t g_mission_slot_next = 0;
 static uint8_t  g_mission_last_flags = 0xFF;
@@ -194,7 +201,8 @@ static uint8_t mission_flags(void) {
     return (uint8_t)((g_mission.reached_7000m)
                    | (g_mission.below_3000m_armed << 1)
                    | (g_mission.anchor_set << 2)
-                   | (g_mission.fallback_vinci_active << 3));
+                   | (g_mission.fallback_vinci_active << 3)
+                   | (g_have_last << 4));
 }
 
 /* Scrive un record nel prossimo slot. Il primo slot di ogni settore viene cancellato prima. */
@@ -211,6 +219,8 @@ static void mission_flash_write(void) {
     r.anchor_lon_100k = g_mission.anchor_lon_100k;
     r.anchor_accum_s  = (uint32_t)(g_mission.anchor_accum_us / 1000000ULL);
     r.nofix_accum_s   = (uint32_t)(g_mission.nofix_accum_us / 1000000ULL);
+    r.last_lat_100k   = g_last_lat_100k;
+    r.last_lon_100k   = g_last_lon_100k;
     r.crc = crc32_buf((const uint8_t *)&r, offsetof(MissionRecord, crc));
 
     uint8_t page[256];
@@ -267,6 +277,7 @@ static void mission_apply_flags(uint8_t flags) {
     g_mission.below_3000m_armed     = (flags >> 1) & 1u;
     g_mission.anchor_set            = (flags >> 2) & 1u;
     g_mission.fallback_vinci_active = (flags >> 3) & 1u;
+    g_have_last                     = (flags >> 4) & 1u;
 }
 
 static void mission_state_load(void) {
@@ -299,6 +310,14 @@ static void mission_state_load(void) {
         g_mission.anchor_accum_us = (uint64_t)fr.anchor_accum_s * 1000000ULL;
         g_mission.nofix_accum_us  = (uint64_t)fr.nofix_accum_s * 1000000ULL;
     }
+
+    if (have_flash && (fr.flags & 0x10u)) {
+        g_last_lat_100k = fr.last_lat_100k;
+        g_last_lon_100k = fr.last_lon_100k;
+        g_have_last = 1;
+    }
+    if (g_have_last)
+        g_mission.nofix_accum_us = GPS_NOFIX_FALLBACK_US;   /* al riavvio si trasmette subito l'ultima posizione */
 
     g_mission.last_tick_us = GetUptime64();
     g_mission_last_flags   = mission_flags();
@@ -391,28 +410,40 @@ static void mission_guard_step(GPStimeContext *gps, WSPRbeaconContext *wb) {
         }
     }
 
-    /* ---- Fallback: 3h senza fix -> posizione Vinci ---- */
+    /* ---- Fallback: 3h senza fix -> trasmissione con l'ultima posizione valida ----
+       Vinci (JN53LS) solo se non c'e' mai stato un fix dopo l'accensione.
+       Il fix GPS reale non viene mai modificato (lo riscrive il parser). */
     if (gps->_time_data._u8_is_solution_active) {
-        g_mission.nofix_accum_us = 0;
+        g_last_lat_100k = (int32_t)gps->_time_data._i64_lat_100k;
+        g_last_lon_100k = (int32_t)gps->_time_data._i64_lon_100k;
+        g_have_last     = 1;
+        g_mission.nofix_accum_us        = 0;
         g_mission.fallback_vinci_active = 0;
+        g_fallback_tx_ok                = 0;
     } else {
         g_mission.nofix_accum_us += dt_us;
 
-        if (g_mission.nofix_accum_us >= GPS_NOFIX_FALLBACK_US) {
-            if (!g_mission.fallback_vinci_active) {
-                g_mission.fallback_vinci_active = 1;
-                StampPrintf("[GPS] Nessun fix da ~3h: invio con 'GPS no fix' e posizione Vinci (%s).\n",
-                            VINCI_LOCATOR6);
-            }
+        if (g_mission.nofix_accum_us < GPS_NOFIX_FALLBACK_US) {
+            g_fallback_tx_ok = 0;          /* meno di 3 ore: comportamento normale, nessuna TX */
+        } else {
+            g_fallback_tx_ok = 1;
 
-            strncpy((char *)wb->_pu8_locator, VINCI_LOCATOR6, sizeof(wb->_pu8_locator) - 1);
+            gps->_time_data._i64_lat_100k = g_last_lat_100k;
+            gps->_time_data._i64_lon_100k = g_last_lon_100k;
+
+            char loc[7];
+            strncpy(loc, get_mh(1e-7 * (double)g_last_lat_100k, 1e-7 * (double)g_last_lon_100k, 6), 6);
+            loc[6] = '\0';
+
+            strncpy((char *)wb->_pu8_locator, loc, sizeof(wb->_pu8_locator) - 1);
             wb->_pu8_locator[sizeof(wb->_pu8_locator) - 1] = '\0';
-            strncpy(wb->telem_4_char_loc, VINCI_LOCATOR6, 4);
+            strncpy(wb->telem_4_char_loc, loc, 4);
             wb->telem_4_char_loc[4] = '\0';
 
-            gps->_time_data._u8_is_solution_active = 0;
-            gps->_time_data._i64_lat_100k = VINCI_LAT_100K;
-            gps->_time_data._i64_lon_100k = VINCI_LON_100K;
+            if (!g_mission.fallback_vinci_active) {
+                g_mission.fallback_vinci_active = 1;
+                StampPrintf("[GPS] Nessun fix da ~3h: trasmissione con ultima posizione nota (%s).\n", loc);
+            }
         }
     }
 
