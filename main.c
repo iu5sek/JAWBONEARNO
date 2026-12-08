@@ -7,6 +7,7 @@
 //  Roman Piksaykin [piksaykin@gmail.com], R2BDY
 //  https://github.com/RPiks/pico-WSPR-tx
 ///////////////////////////////////////////////////////////////////////////////
+#include <stddef.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -77,6 +78,348 @@ static int had_crash = 0;
 
 const uint32_t freqs[14] =   							//A:LF,B:MF,C:160,D:80,E:60,F:40,G:30,H:20,I:17,J:15,K:12,L:10,M=6,N:2
     {137500,475700,1838100,3570100,5288700,7040100,10140200,14097100,18106100,21096100,24926100,28126100,50294500,144490500};
+
+
+/* >>> MODIFICA (rev.3): guardia missione, stato persistente in flash (ring a record) <<< */
+#define VINCI_LAT_100K          437708333LL   // 43.770833° N (centro sub-square JN53LS)
+#define VINCI_LON_100K          109583333LL   // 10.958333° E (centro sub-square JN53LS)
+#define VINCI_LOCATOR6          "JN53LS"
+
+#define ALT_HIGH_THRESHOLD_M    7000.0f
+#define ALT_LOW_THRESHOLD_M     3000.0f
+#define STATIONARY_WINDOW_US    (2ULL * 24ULL * 3600ULL * 1000000ULL)  // 2 giorni di fermo accumulato
+#define GPS_NOFIX_FALLBACK_US   (3ULL * 3600ULL * 1000000ULL)          // 3 ore senza fix accumulate
+#define STATIONARY_MOVE_M       100.0f
+#define MISSION_SCRATCH_MAGIC   0x5742u   // nei 16 bit alti di watchdog_hw->scratch[3]
+
+/* Area flash dello stato missione: settori 321..324 (fuori da programma 0..63,
+   NVRAM 64, log GPS 65..320). Ring di 4 settori x 16 record da 256 byte. */
+#define MISSION_FLASH_SEC0        321u
+#define MISSION_FLASH_SECTORS     4u
+#define MISSION_SLOTS_PER_SEC     (4096u / 256u)                         // 16
+#define MISSION_SLOTS            (MISSION_FLASH_SECTORS * MISSION_SLOTS_PER_SEC)
+#define MISSION_REC_MAGIC         0x4D495331u                           // 'MIS1'
+#define MISSION_FLASH_PERIOD_US   (60ULL * 1000000ULL)                  // scrittura periodica: 1/min
+
+#if defined(PICO_FLASH_SIZE_BYTES)
+#if ((MISSION_FLASH_SEC0 + MISSION_FLASH_SECTORS) * 4096u) > PICO_FLASH_SIZE_BYTES
+#error "Area stato missione oltre la dimensione della flash"
+#endif
+#endif
+
+/* Record di stato in flash. Ogni record occupa una pagina (256 byte), con CRC32. */
+typedef struct __attribute__((packed)) {
+    uint32_t magic;
+    uint32_t seq;               // numero progressivo, cresce ad ogni scrittura
+    uint8_t  flags;             // bit0 reached, bit1 armed, bit2 anchor_set, bit3 fallback
+    uint8_t  _r[3];
+    int32_t  anchor_lat_100k;
+    int32_t  anchor_lon_100k;
+    uint32_t anchor_accum_s;
+    uint32_t nofix_accum_s;
+    uint32_t crc;               // CRC32 dei byte precedenti
+} MissionRecord;
+
+_Static_assert(sizeof(MissionRecord) == 32, "MissionRecord deve essere 32 byte");
+
+/*
+ * Stato della guardia.
+ * - Nessun timestamp assoluto: il timer di uptime si azzera ad ogni reboot,
+ *   quindi si salvano solo DURATE accumulate.
+ * - Copia rapida in watchdog_hw->scratch[3..7] (sopravvive ai reset da watchdog).
+ * - Copia durevole in flash, scritta ogni 60 s e subito al cambio di stato.
+ *   Al boot: se lo scratch è valido si usa lui (è più recente), altrimenti il
+ *   record flash più recente con CRC valido.
+ */
+typedef struct {
+    uint8_t  reached_7000m;
+    uint8_t  below_3000m_armed;
+    uint8_t  anchor_set;
+    uint8_t  fallback_vinci_active;
+    int32_t  anchor_lat_100k;
+    int32_t  anchor_lon_100k;
+    uint64_t anchor_accum_us;
+    uint64_t nofix_accum_us;
+    uint64_t last_tick_us;        // solo RAM
+} MissionGuardState;
+
+static MissionGuardState g_mission = {0};
+static uint32_t g_mission_seq = 1;
+static uint32_t g_mission_slot_next = 0;
+static uint8_t  g_mission_last_flags = 0xFF;
+static uint64_t g_mission_last_flash_us = 0;
+
+/* ---------- CRC32 (bit a bit, poche chiamate) ---------- */
+static uint32_t crc32_buf(const uint8_t *p, size_t n) {
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; i++) {
+        c ^= p[i];
+        for (int k = 0; k < 8; k++)
+            c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+    }
+    return ~c;
+}
+
+/* ---------- flash ---------- */
+static uint32_t mission_slot_off(uint32_t slot) {
+    return MISSION_FLASH_SEC0 * 4096u + slot * 256u;     // offset dalla base flash
+}
+
+static int mission_slot_blank(uint32_t slot) {
+    const uint8_t *p = (const uint8_t *)(XIP_BASE + mission_slot_off(slot));
+    for (size_t i = 0; i < sizeof(MissionRecord); i++)
+        if (p[i] != 0xFF) return 0;
+    return 1;
+}
+
+/* Restituisce 1 e riempie *out se esiste un record valido più recente. */
+static int mission_flash_scan(MissionRecord *out, uint32_t *best_slot) {
+    int found = 0;
+    uint32_t best_seq = 0;
+    for (uint32_t slot = 0; slot < MISSION_SLOTS; slot++) {
+        const MissionRecord *r = (const MissionRecord *)(XIP_BASE + mission_slot_off(slot));
+        if (r->magic != MISSION_REC_MAGIC) continue;
+        if (crc32_buf((const uint8_t *)r, offsetof(MissionRecord, crc)) != r->crc) continue;
+        if (!found || (int32_t)(r->seq - best_seq) > 0) {
+            found = 1;
+            best_seq = r->seq;
+            *out = *r;
+            *best_slot = slot;
+        }
+    }
+    return found;
+}
+
+static uint8_t mission_flags(void) {
+    return (uint8_t)((g_mission.reached_7000m)
+                   | (g_mission.below_3000m_armed << 1)
+                   | (g_mission.anchor_set << 2)
+                   | (g_mission.fallback_vinci_active << 3));
+}
+
+/* Scrive un record nel prossimo slot. Il primo slot di ogni settore viene cancellato prima. */
+static void mission_flash_write(void) {
+    uint32_t slot = g_mission_slot_next;
+    uint32_t off  = mission_slot_off(slot);
+
+    MissionRecord r;
+    memset(&r, 0, sizeof(r));
+    r.magic           = MISSION_REC_MAGIC;
+    r.seq             = g_mission_seq;
+    r.flags           = mission_flags();
+    r.anchor_lat_100k = g_mission.anchor_lat_100k;
+    r.anchor_lon_100k = g_mission.anchor_lon_100k;
+    r.anchor_accum_s  = (uint32_t)(g_mission.anchor_accum_us / 1000000ULL);
+    r.nofix_accum_s   = (uint32_t)(g_mission.nofix_accum_us / 1000000ULL);
+    r.crc = crc32_buf((const uint8_t *)&r, offsetof(MissionRecord, crc));
+
+    uint8_t page[256];
+    memset(page, 0xFF, sizeof(page));
+    memcpy(page, &r, sizeof(r));
+
+    uint32_t ints = save_and_disable_interrupts();
+    if ((slot % MISSION_SLOTS_PER_SEC) == 0)
+        flash_range_erase(off & ~(4096u - 1u), 4096u);
+    flash_range_program(off, page, sizeof(page));
+    restore_interrupts(ints);
+
+    g_mission_slot_next = (slot + 1) % MISSION_SLOTS;
+    g_mission_seq++;
+    g_mission_last_flags    = r.flags;
+    g_mission_last_flash_us = GetUptime64();
+}
+
+/* Scrittura durevole: forzata oppure quando cambiano i flag o è passato il periodo. */
+static void mission_persist(int force) {
+    uint8_t  fl  = mission_flags();
+    uint64_t now = GetUptime64();
+    if (force || fl != g_mission_last_flags ||
+        (now - g_mission_last_flash_us) >= MISSION_FLASH_PERIOD_US)
+        mission_flash_write();
+}
+
+static void mission_flash_erase_all(void) {
+    for (uint32_t s = 0; s < MISSION_FLASH_SECTORS; s++) {
+        uint32_t ints = save_and_disable_interrupts();
+        flash_range_erase((MISSION_FLASH_SEC0 + s) * 4096u, 4096u);
+        restore_interrupts(ints);
+        watchdog_update();
+    }
+}
+
+/* ---------- scratch (copia rapida) ---------- */
+static void mission_state_save(void) {
+    uint32_t flags = mission_flags();
+    watchdog_hw->scratch[3] = (MISSION_SCRATCH_MAGIC << 16) | flags;
+    watchdog_hw->scratch[4] = (uint32_t)g_mission.anchor_lat_100k;
+    watchdog_hw->scratch[5] = (uint32_t)g_mission.anchor_lon_100k;
+    watchdog_hw->scratch[6] = (uint32_t)(g_mission.anchor_accum_us / 1000000ULL);
+    watchdog_hw->scratch[7] = (uint32_t)(g_mission.nofix_accum_us / 1000000ULL);
+}
+
+static void mission_state_clear(void) {
+    for (int i = 3; i < 8; i++)
+        watchdog_hw->scratch[i] = 0;
+}
+
+static void mission_apply_flags(uint8_t flags) {
+    g_mission.reached_7000m         = (flags >> 0) & 1u;
+    g_mission.below_3000m_armed     = (flags >> 1) & 1u;
+    g_mission.anchor_set            = (flags >> 2) & 1u;
+    g_mission.fallback_vinci_active = (flags >> 3) & 1u;
+}
+
+static void mission_state_load(void) {
+    memset(&g_mission, 0, sizeof(g_mission));
+
+    /* Posizione di scrittura: dopo l'ultimo record valido, saltando slot corrotti. */
+    MissionRecord fr;
+    uint32_t best_slot = 0;
+    int have_flash = mission_flash_scan(&fr, &best_slot);
+
+    uint32_t next = have_flash ? (best_slot + 1) % MISSION_SLOTS : 0;
+    for (uint32_t i = 0; i < MISSION_SLOTS &&
+                         (next % MISSION_SLOTS_PER_SEC) != 0 &&
+                         !mission_slot_blank(next); i++)
+        next = (next + 1) % MISSION_SLOTS;
+    g_mission_slot_next = next;
+    g_mission_seq = have_flash ? (fr.seq + 1) : 1;
+
+    /* Stato: lo scratch se valido (più recente), altrimenti la flash. */
+    if ((watchdog_hw->scratch[3] >> 16) == MISSION_SCRATCH_MAGIC) {
+        mission_apply_flags((uint8_t)(watchdog_hw->scratch[3] & 0xFFu));
+        g_mission.anchor_lat_100k = (int32_t)watchdog_hw->scratch[4];
+        g_mission.anchor_lon_100k = (int32_t)watchdog_hw->scratch[5];
+        g_mission.anchor_accum_us = (uint64_t)watchdog_hw->scratch[6] * 1000000ULL;
+        g_mission.nofix_accum_us  = (uint64_t)watchdog_hw->scratch[7] * 1000000ULL;
+    } else if (have_flash) {
+        mission_apply_flags(fr.flags);
+        g_mission.anchor_lat_100k = fr.anchor_lat_100k;
+        g_mission.anchor_lon_100k = fr.anchor_lon_100k;
+        g_mission.anchor_accum_us = (uint64_t)fr.anchor_accum_s * 1000000ULL;
+        g_mission.nofix_accum_us  = (uint64_t)fr.nofix_accum_s * 1000000ULL;
+    }
+
+    g_mission.last_tick_us = GetUptime64();
+    g_mission_last_flags   = mission_flags();
+    g_mission_last_flash_us = GetUptime64();
+}
+
+static void erase_everything_including_callsign(void) {
+    printf("\n[GUARD] >7000m -> <3000m -> fermo 2gg: CANCELLAZIONE TOTALE (incluso nominativo)!\n");
+    stdio_flush();
+
+    memset(_callsign, 0, sizeof(_callsign));
+    memset(_id13, 0, sizeof(_id13));
+    memset(_start_minute, 0, sizeof(_start_minute));
+    memset(_lane, 0, sizeof(_lane));
+    memset(_suffix, 0, sizeof(_suffix));
+    memset(_verbosity, 0, sizeof(_verbosity));
+    memset(_Optional_Debug, 0, sizeof(_Optional_Debug));
+    memset(_DEXT_config, 0, sizeof(_DEXT_config));
+    memset(_Klock_speed, 0, sizeof(_Klock_speed));
+    memset(_Datalog_mode, 0, sizeof(_Datalog_mode));
+    memset(_Datalog_sleep_minutes, 0, sizeof(_Datalog_sleep_minutes));
+    memset(_U4B_chan, 0, sizeof(_U4B_chan));
+    memset(_band, 0, sizeof(_band));
+
+    /* 1) Log GPS, settore per settore. */
+    for (uint32_t sec = 65; sec < 321; sec++) {
+        uint32_t ints = save_and_disable_interrupts();
+        flash_range_erase(sec * 4096u, 4096u);
+        restore_interrupts(ints);
+        watchdog_update();
+    }
+
+    /* 2) NVRAM. */
+    uint32_t ints = save_and_disable_interrupts();
+    flash_range_erase(FLASH_TARGET_OFFSET, 4096u);
+    restore_interrupts(ints);
+
+    /* 3) Stato missione: ultimo, così un'interruzione lascia la guardia armata. */
+    mission_flash_erase_all();
+    mission_state_clear();
+
+    watchdog_enable(100, 1);
+    for (;;) {}
+}
+
+/* Passo di guardia: una volta per ciclo del loop principale. */
+static void mission_guard_step(GPStimeContext *gps, WSPRbeaconContext *wb) {
+    if (!gps || !wb) return;
+
+    uint64_t now_us = GetUptime64();
+    uint64_t dt_us  = now_us - g_mission.last_tick_us;   // monotono nel singolo boot
+    g_mission.last_tick_us = now_us;
+
+    /* ---- Guardia altitudine + fermo (richiede fix) ---- */
+    if (gps->_time_data._u8_is_solution_active) {
+        float   alt = gps->_altitude;
+        int64_t lat = gps->_time_data._i64_lat_100k;
+        int64_t lon = gps->_time_data._i64_lon_100k;
+
+        if (alt >= ALT_HIGH_THRESHOLD_M) {
+            g_mission.reached_7000m     = 1;
+            g_mission.below_3000m_armed = 0;
+            g_mission.anchor_set        = 0;
+            g_mission.anchor_accum_us   = 0;
+        } else if (g_mission.reached_7000m && alt < ALT_LOW_THRESHOLD_M) {
+            g_mission.below_3000m_armed = 1;
+
+            if (!g_mission.anchor_set) {
+                g_mission.anchor_set      = 1;
+                g_mission.anchor_lat_100k = (int32_t)lat;
+                g_mission.anchor_lon_100k = (int32_t)lon;
+                g_mission.anchor_accum_us = 0;
+            } else {
+                float dlat_m = fabsf((float)(lat - g_mission.anchor_lat_100k)) * 0.0111111f;
+                float dlon_m = fabsf((float)(lon - g_mission.anchor_lon_100k)) * 0.0111111f * 0.7f;
+
+                if ((dlat_m + dlon_m) > STATIONARY_MOVE_M) {
+                    g_mission.anchor_lat_100k = (int32_t)lat;
+                    g_mission.anchor_lon_100k = (int32_t)lon;
+                    g_mission.anchor_accum_us = 0;
+                } else {
+                    g_mission.anchor_accum_us += dt_us;
+                    if (g_mission.anchor_accum_us >= STATIONARY_WINDOW_US) {
+                        mission_state_save();
+                        mission_persist(1);                 // stato finale su flash prima di cancellare
+                        erase_everything_including_callsign();   /* non ritorna */
+                    }
+                }
+            }
+        }
+    }
+
+    /* ---- Fallback: 3h senza fix -> posizione Vinci ---- */
+    if (gps->_time_data._u8_is_solution_active) {
+        g_mission.nofix_accum_us = 0;
+        g_mission.fallback_vinci_active = 0;
+    } else {
+        g_mission.nofix_accum_us += dt_us;
+
+        if (g_mission.nofix_accum_us >= GPS_NOFIX_FALLBACK_US) {
+            if (!g_mission.fallback_vinci_active) {
+                g_mission.fallback_vinci_active = 1;
+                StampPrintf("[GPS] Nessun fix da ~3h: invio con 'GPS no fix' e posizione Vinci (%s).\n",
+                            VINCI_LOCATOR6);
+            }
+
+            strncpy((char *)wb->_pu8_locator, VINCI_LOCATOR6, sizeof(wb->_pu8_locator) - 1);
+            wb->_pu8_locator[sizeof(wb->_pu8_locator) - 1] = '\0';
+            strncpy(wb->telem_4_char_loc, VINCI_LOCATOR6, 4);
+            wb->telem_4_char_loc[4] = '\0';
+
+            gps->_time_data._u8_is_solution_active = 0;
+            gps->_time_data._i64_lat_100k = VINCI_LAT_100K;
+            gps->_time_data._i64_lon_100k = VINCI_LON_100K;
+        }
+    }
+
+    mission_state_save();      /* copia rapida in RAM/scratch */
+    mission_persist(0);       /* flash: solo su cambio di flag o ogni 60 s */
+}
+/* >>> FINE MODIFICA <<< */
 
 
 void hardfault_handler_c(uint32_t *stack) {
@@ -209,10 +552,12 @@ int main()
     int tick = 0;int tick2 = 0;int tickd = 0;  //used for timing various messages
 	LED_sequence_start_time = get_absolute_time();
 	watchdog_enable(5000, 1);  // 5-second watchdog; must call watchdog_update() in main loop
+	mission_state_load();
 
     for(;;)   //loop every ~ half second
     {
 		watchdog_update();
+		mission_guard_step(RfGen._pGPStime, pWB);
 		if (RfGen._pGPStime->_debug_print_pending) {
 			RfGen._pGPStime->_debug_print_pending = 0;
 			printf("%s", (char*)RfGen._pGPStime->_debug_print_buff);
@@ -1088,7 +1433,11 @@ if(_Datalog_mode[0]=='W')
   {
 	printf("wiping in process, please wait...\n");
 	uint32_t ints = save_and_disable_interrupts();	
-	flash_range_erase(FLASH_SECTOR_SIZE*65L,FLASH_SECTOR_SIZE*256L );  
+	for (uint32_t sec = 65; sec < 321; sec++) {
+		uint32_t ints_w = save_and_disable_interrupts();
+		flash_range_erase(sec * FLASH_SECTOR_SIZE, FLASH_SECTOR_SIZE);
+		restore_interrupts(ints_w);
+	}  
 	restore_interrupts (ints);
 	printf("* * * Done Wiping! * * * \n");
   }
