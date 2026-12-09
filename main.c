@@ -91,6 +91,8 @@ const uint32_t freqs[14] =   							//A:LF,B:MF,C:160,D:80,E:60,F:40,G:30,H:20,I
 #define STATIONARY_MOVE_M       100.0f
 #define GPS_NOFIX_FALLBACK_US   (3ULL * 3600ULL * 1000000ULL)          // 3 ore senza fix accumulate
 #define MISSION_SCRATCH_MAGIC   0x5742u   // nei 16 bit alti di watchdog_hw->scratch[3]
+#define SDK_WDOG_NONREBOOT_MAGIC 0x6ab73121u  // scritto dall'SDK in scratch[4] da watchdog_enable()
+#define ALT_HIGH_CONFIRM_US     (5ULL * 60ULL * 1000000ULL)            // >=7000 m per 5 min consecutivi prima di armare
 
 /* Area flash dello stato missione: settori 321..324 (fuori da programma 0..63,
    NVRAM 64, log GPS 65..320). Ring di 4 settori x 16 record da 256 byte. */
@@ -143,6 +145,7 @@ typedef struct {
     uint64_t anchor_accum_us;
     uint64_t nofix_accum_us;
     uint64_t last_tick_us;        // solo RAM
+    uint64_t high_accum_us;       // solo RAM: tempo consecutivo >= 7000 m (debounce)
 } MissionGuardState;
 
 static MissionGuardState g_mission = {0};
@@ -240,7 +243,12 @@ static void mission_flash_write(void) {
 }
 
 /* Scrittura durevole: forzata oppure quando cambiano i flag o è passato il periodo. */
+extern int WSPRbeaconTxPhaseActive(void);   // WSPRbeacon.c: 1 durante la trasmissione
+
 static void mission_persist(int force) {
+    /* Durante la TX gli interrupt disabilitati dall'erase ritarderebbero la ISR dei simboli:
+       si rimanda (la condizione resta vera e la scrittura avviene subito dopo la TX). */
+    if (!force && WSPRbeaconTxPhaseActive()) return;
     uint8_t  fl  = mission_flags();
     uint64_t now = GetUptime64();
     if (force || fl != g_mission_last_flags ||
@@ -296,13 +304,30 @@ static void mission_state_load(void) {
     g_mission_slot_next = next;
     g_mission_seq = have_flash ? (fr.seq + 1) : 1;
 
-    /* Stato: lo scratch se valido (più recente), altrimenti la flash. */
+    /* Stato: lo scratch se valido (piu' recente), altrimenti la flash.
+       scratch[4] viene sovrascritto dall'SDK (watchdog_enable) e puo' contenere SDK_WDOG_NONREBOOT_MAGIC
+       o altro: l'ancora dallo scratch si usa solo se plausibile, altrimenti si usa il record flash. */
     if ((watchdog_hw->scratch[3] >> 16) == MISSION_SCRATCH_MAGIC) {
         mission_apply_flags((uint8_t)(watchdog_hw->scratch[3] & 0xFFu));
-        g_mission.anchor_lat_100k = (int32_t)watchdog_hw->scratch[4];
-        g_mission.anchor_lon_100k = (int32_t)watchdog_hw->scratch[5];
-        g_mission.anchor_accum_us = (uint64_t)watchdog_hw->scratch[6] * 1000000ULL;
         g_mission.nofix_accum_us  = (uint64_t)watchdog_hw->scratch[7] * 1000000ULL;
+
+        int32_t s_lat = (int32_t)watchdog_hw->scratch[4];
+        int32_t s_lon = (int32_t)watchdog_hw->scratch[5];
+        int anchor_ok = (watchdog_hw->scratch[4] != SDK_WDOG_NONREBOOT_MAGIC) &&
+                        (s_lat >= -900000000 && s_lat <= 900000000) &&
+                        (s_lon >= -1800000000 && s_lon <= 1800000000);
+        if (anchor_ok) {
+            g_mission.anchor_lat_100k = s_lat;
+            g_mission.anchor_lon_100k = s_lon;
+            g_mission.anchor_accum_us = (uint64_t)watchdog_hw->scratch[6] * 1000000ULL;
+        } else if (have_flash && (fr.flags & 0x04u)) {
+            g_mission.anchor_lat_100k = fr.anchor_lat_100k;
+            g_mission.anchor_lon_100k = fr.anchor_lon_100k;
+            g_mission.anchor_accum_us = (uint64_t)fr.anchor_accum_s * 1000000ULL;
+        } else {
+            g_mission.anchor_set = 0;          /* ancora non recuperabile: si riparte da zero */
+            g_mission.anchor_accum_us = 0;
+        }
     } else if (have_flash) {
         mission_apply_flags(fr.flags);
         g_mission.anchor_lat_100k = fr.anchor_lat_100k;
@@ -322,6 +347,34 @@ static void mission_state_load(void) {
     g_mission.last_tick_us = GetUptime64();
     g_mission_last_flags   = mission_flags();
     g_mission_last_flash_us = GetUptime64();
+}
+
+/* Se la cancellazione e' stata interrotta dopo l'erase della NVRAM, il boot resta nel ciclo
+   "BAD values" e il loop principale (con la guardia) non gira mai: qui si completa la pulizia
+   dello stato, altrimenti alla riconfigurazione la cancellazione ripartirebbe. */
+static void mission_finish_pending_wipe(void) {
+    if (g_mission.reached_7000m && g_mission.below_3000m_armed &&
+        g_mission.anchor_set && g_mission.anchor_accum_us >= STATIONARY_WINDOW_US) {
+        printf("[GUARD] cancellazione interrotta rilevata: completo la pulizia dello stato.\n");
+        mission_flash_erase_all();
+        mission_state_clear();
+        g_mission.reached_7000m = g_mission.below_3000m_armed = g_mission.anchor_set = 0;
+        g_mission.anchor_accum_us = 0;
+        g_mission_slot_next = 0;
+        g_mission_last_flags = 0xFF;
+    }
+}
+
+/* Disarmo manuale (menu G): azzera latch, ancora e contatori di fermo; conserva ultima posizione. */
+static void mission_disarm(void) {
+    g_mission.reached_7000m = g_mission.below_3000m_armed = g_mission.anchor_set = 0;
+    g_mission.anchor_lat_100k = g_mission.anchor_lon_100k = 0;
+    g_mission.anchor_accum_us = 0;
+    g_mission.high_accum_us = 0;
+    mission_flash_erase_all();
+    g_mission_slot_next = 0;
+    mission_state_save();
+    mission_flash_write();      /* record fresco: mantiene ultima posizione valida */
 }
 
 static void erase_everything_including_callsign(void) {
@@ -377,11 +430,16 @@ static void mission_guard_step(GPStimeContext *gps, WSPRbeaconContext *wb) {
         int64_t lat = gps->_time_data._i64_lat_100k;
         int64_t lon = gps->_time_data._i64_lon_100k;
 
+        if (alt < ALT_HIGH_THRESHOLD_M) g_mission.high_accum_us = 0;   // debounce: serve quota continua
+
         if (alt >= ALT_HIGH_THRESHOLD_M) {
-            g_mission.reached_7000m     = 1;
-            g_mission.below_3000m_armed = 0;
-            g_mission.anchor_set        = 0;
-            g_mission.anchor_accum_us   = 0;
+            g_mission.high_accum_us += dt_us;
+            if (g_mission.reached_7000m || g_mission.high_accum_us >= ALT_HIGH_CONFIRM_US) {
+                g_mission.reached_7000m     = 1;
+                g_mission.below_3000m_armed = 0;
+                g_mission.anchor_set        = 0;
+                g_mission.anchor_accum_us   = 0;
+            }
         } else if (g_mission.reached_7000m && alt < ALT_LOW_THRESHOLD_M) {
             g_mission.below_3000m_armed = 1;
 
@@ -490,6 +548,7 @@ int main()
 	}
 
 	read_NVRAM();				//reads values of _callsign,  _verbosity etc from NVRAM. MUST READ THESE *BEFORE* InitPicoPins
+	mission_state_load();		//stato guardia: PRIMA di qualsiasi watchdog_enable (l'SDK sporca scratch[4])
 	gpio_init(LED_PIN);	gpio_set_dir(LED_PIN, GPIO_OUT); //initialize LED output
 	for (int i=0;i < 40;i++)     //do some blinky on startup, allows time for power supply to stabilize before GPS unit enabled, give user chance to interrupt boot
 		{gpio_put(LED_PIN, 1); printf(" %d",(60-i));
@@ -501,6 +560,7 @@ int main()
 
 	if (check_data_validity()==-1)  //if data was bad, breathe LED for 15 seconds and reboot. or if user presses a key enter setup
 		{
+			mission_finish_pending_wipe();
 			printf("\nBAD values in NVRAM detected! will reboot in 10 seconds... press any key to enter user-setup menu..\n");
 			fader=0;
 			absolute_time_t _nvram_reboot_at = make_timeout_time_ms(10000);
@@ -582,8 +642,8 @@ int main()
 	RfGen._pGPStime->verbosity=(uint8_t)_verbosity[0]-'0';   
     int tick = 0;int tick2 = 0;int tickd = 0;  //used for timing various messages
 	LED_sequence_start_time = get_absolute_time();
+	g_mission.last_tick_us = GetUptime64();   // il tempo di avvio non va contato nei dt
 	watchdog_enable(5000, 1);  // 5-second watchdog; must call watchdog_update() in main loop
-	mission_state_load();
 
     for(;;)   //loop every ~ half second
     {
@@ -978,7 +1038,7 @@ show_values();          /* shows current VALUES  AND list of Valid Commands */
     for(;;)
 	{
 		printf(UNDERLINE_ON);printf(BRIGHT);
-		printf("\nEnter the command (X,C,S,U,B,V,T,F,O,Z):");printf(UNDERLINE_OFF);printf(NORMAL);
+		printf("\nEnter the command (X,C,S,U,B,V,T,F,O,Z,G=disarm guard):");printf(UNDERLINE_OFF);printf(NORMAL);
 		{
 			absolute_time_t _menu_deadline = make_timeout_time_ms(60000);
 			c = PICO_ERROR_TIMEOUT;
@@ -1045,6 +1105,11 @@ show_values();          /* shows current VALUES  AND list of Valid Commands */
 			case '>': {printf("> was pressed");InitPicoPins();gpio_put(GPS_ENABLE_PIN,0);} break;
 			case '?': {printf("? was pressed");InitPicoPins();gpio_put(VFO_ENABLE_PIN,1);gpio_put(GPS_ENABLE_PIN,1);} break;
 			case 'M': {	InitPicoPins();		gpio_put(GPS_ENABLE_PIN,0);		gpio_put(VFO_ENABLE_PIN,0);I2C_init();sleep_ms(2);si5351aSetFrequency(1400000000);} break;*/
+			case 'G':
+				get_user_input("Disarm self-destruct guard? Type Y to confirm: ", str, sizeof(str));
+				if (str[0]=='Y' || str[0]=='y') { mission_disarm(); printf("Guard disarmed.\n"); }
+				else printf("Cancelled.\n");
+				break;
 			case 'Z':
 				if (had_crash)
 					printf("\nLast crash: PC=0x%08X  LR=0x%08X\n", crash_pc, crash_lr);

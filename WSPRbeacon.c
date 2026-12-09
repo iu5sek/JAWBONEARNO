@@ -57,6 +57,7 @@ extern int RFOUT_PIN;
 extern int xmit_count;
 extern int32_t seconds_for_lock_previous;
 extern int gps_state;
+extern uint8_t g_fallback_tx_ok;
 
 static void sleep_callback(void) {
     printf("RTC woke us up\n");
@@ -180,10 +181,13 @@ else                                       //if we get here, U4B is enabled
 }
 //*****************************************************************************************************************************
 
+/* 1 mentre la macchina a stati e' in fase di trasmissione (60..80); usato da main.c per rimandare scritture flash */
+int WSPRbeaconTxPhaseActive(void) { return (SEQ >= 60 && SEQ <= 80); }
+
 int WSPRbeaconTxScheduler(WSPRbeaconContext *pctx, int verbose)   // called every half second from Main.c
 {
               	
-    const uint32_t is_GPS_active = pctx->_pTX->_p_oscillator->_pGPStime->_time_data._u8_is_solution_active;  //on if valid 3d fix
+	const uint32_t is_GPS_active = (pctx->_pTX->_p_oscillator->_pGPStime->_time_data._u8_is_solution_active) || g_fallback_tx_ok;
 	pctx->_txSched.minutes_since_boot=floor((to_ms_since_boot(get_absolute_time()) / (uint32_t)60000) );     //used for DEXT
 	
 	if (SEQ==10)
