@@ -95,9 +95,10 @@ const uint32_t freqs[14] =   							//A:LF,B:MF,C:160,D:80,E:60,F:40,G:30,H:20,I
  *  - Distanza in longitudine corretta con cos(latitudine) (prima 0.7 fisso).
  *  - Scrittura periodica rimandata se e' in corso una trasmissione WSPR (la cancellazione
  *    di un settore ferma gli interrupt per 45-400 ms). I cambi di stato si scrivono subito.
- *  - Tolto il fallback "trasmissione senza fix": lo scheduler trasmette solo con un fix
- *    valido, quindi non aveva effetto. Resta memorizzata l'ultima posizione valida,
- *    visibile con il comando G.
+ *  - Fallback "trasmissione senza fix": nella rev.3 il flag non era letto da nessuno e
+ *    non trasmetteva mai. Rev.5: dopo 3 h senza fix lo scheduler trasmette l'ultima
+ *    posizione nota (o Vinci se non c'e' mai stato un fix), con orario da un orologio interno
+ *    sincronizzato dall'ultima frase GPS valida (vedi sotto e docs/MODIFICHE_rev5.md).
  *  - Prima della cancellazione totale: trasmissione fermata, oscillatore e GPS spenti.
  *  - Comando G del menu: stato della guardia e azzeramento con conferma.
  *
@@ -114,6 +115,23 @@ const uint32_t freqs[14] =   							//A:LF,B:MF,C:160,D:80,E:60,F:40,G:30,H:20,I
 #define STATIONARY_WINDOW_US      (2ULL * 24ULL * 3600ULL * 1000000ULL)  // 2 giorni di fermo accumulato
 #define STATIONARY_MOVE_M         100.0f
 #define DEG2RAD_F                 0.017453292519943f
+
+/* ---- Fallback senza fix (rev.5) ---- */
+#ifndef FALLBACK_NOFIX_MIN
+#define FALLBACK_NOFIX_MIN        180                                    // minuti senza fix prima di trasmettere (3 ore). Per provare sul banco: -DFALLBACK_NOFIX_MIN=10
+#endif
+#define FALLBACK_NOFIX_US         ((uint64_t)FALLBACK_NOFIX_MIN * 60ULL * 1000000ULL)
+#ifndef FALLBACK_CLOCK_MAX_H
+#define FALLBACK_CLOCK_MAX_H      6                                      // ore massime di orologio interno senza una nuova sincronizzazione
+#endif
+#define FALLBACK_CLOCK_MAX_US     ((uint64_t)FALLBACK_CLOCK_MAX_H * 3600ULL * 1000000ULL)
+#define FALLBACK_SYNC_TOL_S       1                                      // un orario GPS senza fix e' accettato solo se coerente entro +-1 s
+#ifndef FALLBACK_TRUST_GPS_TIME_AT_BOOT
+#define FALLBACK_TRUST_GPS_TIME_AT_BOOT 0                                // 1 = dopo un riavvio accetta anche un orario GPS senza fix
+#endif
+#define VINCI_LAT_100K            437708333LL                            // 43.770833 N (centro JN53LS), usata se non c'e' mai stato un fix
+#define VINCI_LON_100K            109583333LL                            // 10.958333 E
+#define VINCI_LOCATOR6            "JN53LS"
 
 #define MISSION_FLASH_SEC0        321u
 #define MISSION_FLASH_SECTORS     4u
@@ -380,6 +398,103 @@ static void erase_everything_including_callsign(void) {
     for (;;) {}
 }
 
+/* ======================= Fallback senza fix (rev.5) =======================
+ * Perche' serve un orologio: lo slot WSPR parte quando i secondi UTC sono 0 a un minuto pari.
+ * Senza fix il GPS non da' un orario affidabile (e viene spento a ogni trasmissione), quindi
+ * l'orario si ricava da un orologio interno: ad ogni frase GGA con orario valido si memorizzano
+ * l'orario UTC e l'istante di arrivo; poi il tempo si estrapola con il timer del processore.
+ *   - Con un fix valido l'orologio si risincronizza a ogni frase (1 volta al secondo).
+ *   - Senza fix un orario GPS e' accettato solo se coincide entro +-1 s con quello interno.
+ *   - L'orologio e' usato al massimo FALLBACK_CLOCK_MAX_H ore dall'ultima sincronizzazione
+ *     (un quarzo da 30 ppm deriva di circa 0,65 s in 6 ore).
+ *   - Dopo un riavvio senza fix l'orologio non e' sincronizzato: il fallback aspetta un fix.
+ */
+static uint8_t  g_clk_valid = 0;          // orologio interno sincronizzato almeno una volta dall'avvio
+static uint32_t g_clk_sod = 0;            // secondi dall'inizio del giorno UTC al momento della sincronizzazione
+static uint64_t g_clk_us = 0;             // GetUptime64() al momento della sincronizzazione
+static uint32_t g_clk_last_us32 = 0;      // ultima frase gia' elaborata
+static uint8_t  g_clk_seen = 0;
+static uint8_t  g_fb_active = 0;          // 1 = lo scheduler puo' trasmettere senza fix
+static uint8_t  g_fb_trust_boot_time = FALLBACK_TRUST_GPS_TIME_AT_BOOT;
+
+static int32_t sod_diff(uint32_t a, uint32_t b) {      // a - b in secondi, nel giro di 24 ore
+    int32_t d = (int32_t)a - (int32_t)b;
+    if (d >  43200) d -= 86400;
+    if (d < -43200) d += 86400;
+    return d;
+}
+
+static uint32_t clk_now_sod(uint64_t now_us) {
+    return (uint32_t)((g_clk_sod + (now_us - g_clk_us) / 1000000ULL) % 86400ULL);
+}
+
+static int clk_is_fresh(uint64_t now_us) {
+    return g_clk_valid && (now_us - g_clk_us) <= FALLBACK_CLOCK_MAX_US;
+}
+
+/* Lettura coerente dell'ultima frase GGA scritta dall'interrupt del GPS (sequence lock).
+   Restituisce 0 se l'interrupt stava scrivendo: si riprova al giro successivo. */
+static int gps_time_snapshot(const GPStimeContext *g, uint32_t *sod, uint32_t *us32, uint8_t *fix, uint8_t *ok) {
+    uint32_t s1 = g->_time_data.gga_seq;
+    if (s1 & 1u) return 0;
+    *sod  = g->_time_data.gga_sod;
+    *us32 = g->_time_data.gga_us32;
+    *ok   = g->_time_data.gga_time_ok;
+    *fix  = g->_time_data._u8_is_solution_active;
+    __asm volatile ("" ::: "memory");
+    return s1 == g->_time_data.gga_seq;
+}
+
+static void fallback_clock_update(const GPStimeContext *gps, uint64_t now_us) {
+    uint32_t sod, us32; uint8_t fix, ok;
+    if (!gps_time_snapshot(gps, &sod, &us32, &fix, &ok)) return;
+    if (g_clk_seen && us32 == g_clk_last_us32) return;          // frase gia' elaborata
+    g_clk_seen = 1;
+    g_clk_last_us32 = us32;
+    if (!ok) return;                                            // campo orario vuoto o malformato
+
+    uint64_t t_rx = now_us - (uint32_t)((uint32_t)now_us - us32);   // istante di arrivo della frase
+    int accept;
+    if (fix)                accept = 1;
+    else if (g_clk_valid)   { int32_t d = sod_diff(sod, clk_now_sod(t_rx));
+                              accept = (d >= -FALLBACK_SYNC_TOL_S && d <= FALLBACK_SYNC_TOL_S); }
+    else                    accept = g_fb_trust_boot_time;
+    if (accept) { g_clk_sod = sod; g_clk_us = t_rx; g_clk_valid = 1; }
+}
+
+static void fallback_update(const GPStimeContext *gps, uint64_t now_us) {
+#if JAWBONE_FALLBACK_TX
+    uint8_t want = (!gps->_time_data._u8_is_solution_active &&
+                    g_mission.nofix_accum_us >= FALLBACK_NOFIX_US &&
+                    clk_is_fresh(now_us)) ? 1 : 0;
+    if (want && !g_fb_active)
+        printf("\n[GPS] Nessun fix da %d min: trasmissione con l'ultima posizione nota.\n", FALLBACK_NOFIX_MIN);
+    if (!want && g_fb_active)
+        printf("\n[GPS] Fallback terminato (fix tornato o orologio interno scaduto).\n");
+    g_fb_active = want;
+#else
+    (void)gps; (void)now_us;
+    g_fb_active = 0;
+#endif
+}
+
+/* ---- interfaccia verso lo scheduler (WSPRbeacon.c) ---- */
+int fallback_tx_active(void) { return g_fb_active; }
+
+void fallback_slot_time(int *minute_digit, int *second) {
+    uint32_t sod = clk_now_sod(GetUptime64());
+    *minute_digit = (int)((sod / 60u) % 10u);
+    *second       = (int)(sod % 60u);
+}
+
+void fallback_apply_position(GPStimeContext *gps) {
+    int32_t lat = g_mission.have_last ? g_mission.last_lat_100k : (int32_t)VINCI_LAT_100K;
+    int32_t lon = g_mission.have_last ? g_mission.last_lon_100k : (int32_t)VINCI_LON_100K;
+    gps->_time_data._i64_lat_100k = lat;
+    gps->_time_data._i64_lon_100k = lon;
+}
+/* =========================================================================== */
+
 /* Passo di guardia: una volta per ciclo del loop principale (~0,5 s). */
 static void mission_guard_step(GPStimeContext *gps, WSPRbeaconContext *wb) {
     (void)wb;
@@ -388,6 +503,8 @@ static void mission_guard_step(GPStimeContext *gps, WSPRbeaconContext *wb) {
     uint64_t now_us = GetUptime64();
     uint64_t dt_us  = now_us - g_mission.last_tick_us;   // monotono nel singolo boot
     g_mission.last_tick_us = now_us;
+
+    fallback_clock_update(gps, now_us);   /* rev.5: orologio interno per il fallback */
 
     if (gps->_time_data._u8_is_solution_active) {
         float   alt  = gps->_altitude;
@@ -446,6 +563,8 @@ static void mission_guard_step(GPStimeContext *gps, WSPRbeaconContext *wb) {
         g_mission.high_accum_us   = 0;
     }
 
+    fallback_update(gps, now_us);   /* rev.5: a questo punto nofix_accum_us e' aggiornato */
+
     mission_persist(0);   /* flash: subito sui cambi di stato, altrimenti ogni 60 s fuori dalla TX */
 }
 
@@ -474,6 +593,22 @@ static void mission_menu(void) {
     } else {
         printf("  Ultima posizione valida: nessuna\n");
     }
+#if JAWBONE_FALLBACK_TX
+    {
+        uint64_t nf = g_mission.nofix_accum_us;
+        uint64_t age = g_clk_valid ? (GetUptime64() - g_clk_us) : 0;
+        printf("  Fallback senza fix: %s\n", g_fb_active ? "ATTIVO (trasmette l'ultima posizione nota)" : "non attivo");
+        printf("    senza fix da %lu h %02lu min (soglia %d min); orologio interno: %s",
+               (unsigned long)(nf / 3600000000ULL), (unsigned long)((nf / 60000000ULL) % 60ULL), FALLBACK_NOFIX_MIN,
+               !g_clk_valid ? "non sincronizzato (serve un fix dopo l'avvio)"
+                            : (age <= FALLBACK_CLOCK_MAX_US ? "valido" : "SCADUTO"));
+        if (g_clk_valid)
+            printf(", sincronizzato %lu min fa (limite %d h)", (unsigned long)(age / 60000000ULL), FALLBACK_CLOCK_MAX_H);
+        printf("\n    posizione trasmessa: %s\n", g_mission.have_last ? "ultima nota" : "Vinci " VINCI_LOCATOR6 " (nessun fix dall'accensione)");
+    }
+#else
+    printf("  Fallback senza fix: disattivato in compilazione\n");
+#endif
     printf("  Flash: prossimo slot %lu, sequenza %lu\n",
            (unsigned long)g_mission_slot_next, (unsigned long)g_mission_seq);
 

@@ -1,5 +1,8 @@
 # JAWBONEARNO – revisione 4 (IU5SEK)
 
+> **Aggiornamento rev.5**: il fallback "senza fix" descritto come tolto più sotto è stato reintrodotto e reso funzionante; vedi [MODIFICHE_rev5.md](MODIFICHE_rev5.md).
+
+
 Correzioni alla guardia missione (rev.3 dell'8/12/2026) e alla lista dei quadranti in cui
 la trasmissione è vietata. Firmware compilato con Pico SDK 2.1.1 e pico-extras sdk-2.1.1:
 nessun errore e nessun avviso nelle parti modificate. Dimensione del programma: 111 KB su

@@ -11,3 +11,6 @@ build/
 build/
 test/test_guardia
 test/mission_block.inc
+test/test_scheduler
+test/util_extract.inc
+test/sched_extract.inc

@@ -222,6 +222,22 @@ int parse_GPS_data(GPStimeContext *pg)
                     break;
             }
         }		
+		pg->_time_data.gga_seq++;   /* rev.5: dispari = aggiornamento in corso (vedi defines.h) */
+		{
+			const char *tf = (const char *)prmc + u8ixcollector[0];
+			int ok = 1;
+			for (int k = 0; k < 6 && ok; k++) if (tf[k] < '0' || tf[k] > '9') ok = 0;   /* campo vuoto o troncato: scartato */
+			uint32_t sod = 0;
+			if (ok) {
+				uint32_t hh = (uint32_t)((tf[0]-'0')*10 + (tf[1]-'0'));
+				uint32_t mm = (uint32_t)((tf[2]-'0')*10 + (tf[3]-'0'));
+				uint32_t ss = (uint32_t)((tf[4]-'0')*10 + (tf[5]-'0'));
+				if (hh > 23 || mm > 59 || ss > 59) ok = 0; else sod = hh*3600u + mm*60u + ss;
+			}
+			pg->_time_data.gga_sod     = sod;
+			pg->_time_data.gga_time_ok = (uint8_t)ok;
+			pg->_time_data.gga_us32    = (uint32_t)tm_fix;
+		}
 		pg->_time_data._u8_last_digit_minutes= *(prmc + u8ixcollector[0] + 3);
 		pg->_time_data._seconds= atoi(((const char *)prmc + u8ixcollector[0] + 4));
 		char first_digit_minute=*(prmc + u8ixcollector[0] + 2);		
@@ -232,6 +248,7 @@ int parse_GPS_data(GPStimeContext *pg)
 		strncpy(pg->_time_data._full_time_string, (const char *)prmc + u8ixcollector[0], 6);pg->_time_data._full_time_string[6]=0;
 				
         pg->_time_data._u8_is_solution_active = (prmc[u8ixcollector[5]]>48);   //numeric 0 for no fix, 1 2 or 3 for various fix types //printf("char is: %c\n",prmc[u8ixcollector[5]]);
+		pg->_time_data.gga_seq++;   /* rev.5: pari = orario e flag del fix coerenti */
 		pg->_time_data.sat_count = atoi((const char *)prmc + u8ixcollector[6]); 
 		
 															if ((spGPStimeContext->verbosity>=6)&&(spGPStimeContext->user_setup_menu_active==0 )) printf("sat count: %d\n",pg->_time_data.sat_count);

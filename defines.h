@@ -159,6 +159,14 @@ typedef struct
     uint8_t sats_qzss;
     uint8_t sats_in_view;   /* sum of all constellation sats in view */
 
+    /* rev.5: orario dell'ultima frase GGA, scritto dall'ISR del GPS e letto dal loop principale.
+       gga_seq e' DISPARI mentre l'ISR sta scrivendo: il lettore scarta la lettura se e' dispari
+       o se cambia durante la copia (lettura coerente senza disabilitare gli interrupt). */
+    volatile uint32_t gga_seq;
+    volatile uint32_t gga_sod;        /* secondi dall'inizio del giorno UTC (hhmmss) */
+    volatile uint32_t gga_us32;       /* GetUptime64() (32 bit bassi) all'arrivo della frase */
+    volatile uint8_t  gga_time_ok;    /* 1 se il campo orario e' hhmmss ben formato e plausibile */
+
 } GPStimeData;
 
 typedef struct
@@ -366,6 +374,15 @@ char *WSPRbeaconGetLastQTHLocator(WSPRbeaconContext *pctx);
 void WSPRbeaconGetTxStatus(const WSPRbeaconContext *pctx, char *buf, int size);
 uint8_t WSPRbeaconIsGPSsolutionActive(const WSPRbeaconContext *pctx);
 int WSPRbeaconIsTransmitting(void);   /* 1 durante una trasmissione WSPR (SEQ >= 60) */
+
+/* rev.5: trasmissione senza fix con l'ultima posizione nota (definite in main.c).
+   Mettere a 0 per disattivare del tutto il fallback. */
+#ifndef JAWBONE_FALLBACK_TX
+#define JAWBONE_FALLBACK_TX 1
+#endif
+int  fallback_tx_active(void);                          /* 1 = lo scheduler puo' trasmettere senza fix */
+void fallback_slot_time(int *minute_digit, int *second); /* ultima cifra dei minuti e secondi, da orologio interno */
+void fallback_apply_position(GPStimeContext *gps);       /* scrive ultima posizione (o Vinci) in _time_data */
 void encode_telen(uint32_t telen_val1,uint32_t telen_val2,char * telen_chars,uint8_t * telen_power, uint8_t packet_type);  
 void encode_telen2(uint32_t telen_val1,uint32_t telen_val2,char * telen_chars,uint8_t * telen_power, uint8_t packet_type);  
 void telem_add_values_to_Big64(int slot, WSPRbeaconContext *c); 

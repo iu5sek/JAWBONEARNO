@@ -53,9 +53,13 @@ char _callsign[7] = "IU5SEK", _id13[3], _start_minute[2], _lane[2], _suffix[2], 
      _Datalog_sleep_minutes[4], _U4B_chan[4], _band[2];
 
 typedef struct {
-    struct { uint8_t _u8_is_solution_active; int sat_count; int64_t _i64_lat_100k, _i64_lon_100k; } _time_data;
+    struct {
+        uint8_t _u8_is_solution_active; int sat_count; int64_t _i64_lat_100k, _i64_lon_100k;
+        volatile uint32_t gga_seq, gga_sod, gga_us32; volatile uint8_t gga_time_ok;
+    } _time_data;
     float _altitude;
 } GPStimeContext;
+#define JAWBONE_FALLBACK_TX 1
 typedef struct { int unused; } WSPRbeaconContext;
 
 #include "mission_block.inc"
@@ -79,7 +83,12 @@ static int avanza(uint64_t durata_s) {
     for (uint64_t t = 0; t < durata_s * 2; t++) { g_now_us += 500000; mission_guard_step(&gps, &wb); }
     return 0;
 }
-static void riavvio(void) { g_now_us = 0; memset(&g_mission, 0, sizeof(g_mission)); g_mission_loaded = 0; mission_state_load(); }
+static void riavvio(void) {
+    g_now_us = 0; memset(&g_mission, 0, sizeof(g_mission)); g_mission_loaded = 0;
+    g_clk_valid = 0; g_clk_seen = 0; g_clk_last_us32 = 0; g_fb_active = 0; g_fb_trust_boot_time = 0;
+    memset(&gps, 0, sizeof(gps));
+    mission_state_load();
+}
 static void nuova_flash(void) { memset(g_flash, 0xFF, sizeof(g_flash)); strcpy(_callsign, "IU5SEK"); g_tx = 0; riavvio(); }
 
 int main(void) {
@@ -176,6 +185,109 @@ int main(void) {
     printf("9) Azzeramento manuale (comando G)\n");
     mission_reset();
     VERIFICA(!mission_flash_scan(&r, &s) && !g_mission.reached_7000m, "stato cancellato in flash e in RAM");
+
+
+    /* ===================== FALLBACK SENZA FIX (rev.5) ===================== */
+    #define H(n) ((uint64_t)(n) * 3600ULL)
+    enum { FIX, NOFIX_ORARIO, NOFIX_SENZA_ORARIO, NOFIX_ORARIO_SBAGLIATO, GPS_SPENTO };
+    static int modo; static int32_t scarto_s;
+    static uint32_t sod0 = 12 * 3600 + 34 * 60 + 50;               /* UTC all'istante 0 della simulazione */
+    #define SOD_VERO() ((uint32_t)((sod0 + g_now_us / 1000000ULL) % 86400ULL))
+    #define PASSO_GPS(durata_s) do { for (uint64_t _t = 0; _t < (uint64_t)(durata_s) * 2; _t++) { \
+        g_now_us += 500000ULL; \
+        if (modo != GPS_SPENTO && (g_now_us % 1000000ULL) == 0) { \
+            gps._time_data.gga_seq++; \
+            gps._time_data.gga_sod = (SOD_VERO() + (uint32_t)(modo == NOFIX_ORARIO_SBAGLIATO ? scarto_s : 0)) % 86400u; \
+            gps._time_data.gga_us32 = (uint32_t)g_now_us; \
+            gps._time_data.gga_time_ok = (modo != NOFIX_SENZA_ORARIO); \
+            gps._time_data._u8_is_solution_active = (modo == FIX); \
+            gps._time_data.gga_seq++; } \
+        mission_guard_step(&gps, &wb); } } while (0)
+    #define SLOT_OK() ({ int _m, _s; fallback_slot_time(&_m, &_s); \
+        _m == (int)((SOD_VERO() / 60u) % 10u) && _s == (int)(SOD_VERO() % 60u); })
+
+    printf("10) Fallback: attivo solo dopo 3 ore senza fix, con orario di slot corretto\n");
+    nuova_flash(); sod0 = 12 * 3600 + 34 * 50 + 50;
+    gps._altitude = 60; gps._time_data.sat_count = 8;
+    gps._time_data._i64_lat_100k = 437000000; gps._time_data._i64_lon_100k = 109000000;
+    modo = FIX; PASSO_GPS(60);
+    VERIFICA(g_clk_valid && !fallback_tx_active(), "con fix: orologio sincronizzato, fallback spento");
+    modo = NOFIX_SENZA_ORARIO; PASSO_GPS(H(3) - 120);
+    VERIFICA(!fallback_tx_active(), "a 2 h 58 senza fix: fallback ancora spento");
+    PASSO_GPS(240);
+    VERIFICA(fallback_tx_active(), "oltre 3 h senza fix: fallback attivo");
+    VERIFICA(SLOT_OK(), "minuto e secondo dell'orologio interno coincidono con l'orario vero");
+    fallback_apply_position(&gps);
+    VERIFICA(gps._time_data._i64_lat_100k == g_mission.last_lat_100k && g_mission.last_lat_100k == 437000000,
+             "posizione trasmessa = ultima posizione valida");
+
+    printf("11) Fallback: l'orologio interno scade dopo il limite senza una nuova sincronizzazione\n");
+    PASSO_GPS(H(2));                          /* ~5 h dall'ultima sincronizzazione */
+    VERIFICA(fallback_tx_active(), "a ~5 h dalla sincronizzazione: ancora attivo");
+    PASSO_GPS(H(2));                          /* ~7 h */
+    VERIFICA(!fallback_tx_active(), "oltre 6 h: orologio scaduto, fallback fermo (niente slot sbagliati)");
+
+    printf("12) Fallback: orario GPS senza fix accettato solo se coerente entro 1 s\n");
+    nuova_flash(); sod0 = 9 * 3600;
+    gps._altitude = 60; gps._time_data._i64_lat_100k = 437000000; gps._time_data._i64_lon_100k = 109000000;
+    modo = FIX; PASSO_GPS(60);
+    modo = NOFIX_SENZA_ORARIO; PASSO_GPS(H(5));
+    uint64_t sync_prima = g_clk_us;
+    modo = NOFIX_ORARIO_SBAGLIATO; scarto_s = 40; PASSO_GPS(30);
+    VERIFICA(g_clk_us == sync_prima && SLOT_OK(), "orario GPS con 40 s di scarto: rifiutato, orologio invariato");
+    modo = NOFIX_ORARIO; PASSO_GPS(30);
+    VERIFICA(g_clk_us > sync_prima && SLOT_OK(), "orario GPS coerente: accettato, orologio risincronizzato");
+    PASSO_GPS(H(8));                          /* ora il GPS fornisce l'orario ogni secondo: e' molto oltre le 6 h */
+    VERIFICA(fallback_tx_active(), "con orario GPS coerente il fallback prosegue oltre le 6 h");
+    modo = NOFIX_SENZA_ORARIO;
+
+    printf("13) Fallback: ritorno del fix\n");
+    modo = FIX; PASSO_GPS(5);
+    VERIFICA(!fallback_tx_active() && g_mission.nofix_accum_us == 0, "fix tornato: fallback spento, contatore azzerato");
+
+    printf("14) Fallback: dopo un riavvio senza fix serve un fix (a meno di abilitarlo)\n");
+    nuova_flash(); sod0 = 15 * 3600;
+    gps._time_data._i64_lat_100k = 437000000; gps._time_data._i64_lon_100k = 109000000;
+    modo = NOFIX_SENZA_ORARIO; PASSO_GPS(H(4));
+    g_mission.nofix_accum_us = H(4) * 1000000ULL; g_mission.have_last = 1; g_mission.last_lat_100k = 437000000; mission_persist(1);
+    riavvio();
+    VERIFICA(g_mission.nofix_accum_us >= H(3) * 1000000ULL, "il tempo senza fix e' riletto dalla flash");
+    modo = NOFIX_ORARIO; PASSO_GPS(120);
+    VERIFICA(!g_clk_valid && !fallback_tx_active(), "orario GPS senza fix dopo il riavvio: non accettato, nessuna trasmissione");
+    g_fb_trust_boot_time = 1; PASSO_GPS(5);
+    VERIFICA(g_clk_valid && fallback_tx_active() && SLOT_OK(), "con FALLBACK_TRUST_GPS_TIME_AT_BOOT: accettato, trasmette");
+
+    printf("15) Fallback: posizione di ripiego\n");
+    nuova_flash(); gps._time_data._i64_lat_100k = 0; gps._time_data._i64_lon_100k = 0;
+    fallback_apply_position(&gps);
+    VERIFICA(gps._time_data._i64_lat_100k == VINCI_LAT_100K && gps._time_data._i64_lon_100k == VINCI_LON_100K,
+             "mai avuto un fix: posizione di Vinci (JN53LS)");
+
+    printf("16) Fallback: lettura coerente dell'orario (sequence lock)\n");
+    nuova_flash(); sod0 = 6 * 3600; modo = GPS_SPENTO;
+    gps._time_data.gga_seq = 7;                         /* dispari: l'interrupt sta scrivendo */
+    gps._time_data.gga_sod = 7 * 3600; gps._time_data.gga_us32 = 100; gps._time_data.gga_time_ok = 1; gps._time_data._u8_is_solution_active = 1;
+    g_now_us = 1000000; mission_guard_step(&gps, &wb);
+    VERIFICA(!g_clk_valid, "contatore dispari: lettura scartata");
+    gps._time_data.gga_seq = 8; g_now_us = 2000000; mission_guard_step(&gps, &wb);
+    VERIFICA(g_clk_valid, "contatore pari: lettura accettata");
+
+    printf("17) Fallback: orario di slot a cavallo della mezzanotte\n");
+    nuova_flash(); sod0 = 86400 - 25; gps._altitude = 60;
+    modo = FIX; PASSO_GPS(10); modo = GPS_SPENTO; PASSO_GPS(40);
+    VERIFICA(SLOT_OK(), "dopo la mezzanotte minuto e secondo restano corretti");
+
+    printf("18) Fallback: campo orario vuoto o malformato e' ignorato\n");
+    nuova_flash(); sod0 = 10 * 3600; gps._altitude = 60;
+    modo = NOFIX_SENZA_ORARIO; g_fb_trust_boot_time = 1; PASSO_GPS(30);
+    VERIFICA(!g_clk_valid, "nessun orario valido: l'orologio non si sincronizza nemmeno con la modalita' permissiva");
+
+    printf("19) Fallback: orario GPS senza fix che attraversa la mezzanotte con 1 s di scarto\n");
+    nuova_flash(); sod0 = 86400 - 12; gps._altitude = 60;
+    modo = FIX; PASSO_GPS(5);                              /* fino alle 23:59:53 */
+    modo = NOFIX_ORARIO; PASSO_GPS(5);                     /* 23:59:58, orario GPS esatto */
+    modo = NOFIX_ORARIO_SBAGLIATO; scarto_s = 1; PASSO_GPS(1);   /* il GPS dice 00:00:00 quando l'orologio interno dice 23:59:59 */
+    VERIFICA(g_clk_us == g_now_us, "scarto di 1 s sul cambio di giorno: accettato (differenza calcolata con il giro di 24 h)");
 
     printf("\n%s: %d verifiche fallite\n", fallite ? "PROVE NON SUPERATE" : "TUTTE LE PROVE SUPERATE", fallite);
     return fallite ? 1 : 0;

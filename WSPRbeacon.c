@@ -41,6 +41,7 @@ static uint32_t previous_msg_count;
 static absolute_time_t GPS_aquisiion_time;
 static uint32_t minute_OF_GPS_aquisition;
 static int SEQ;
+static uint8_t tx_is_fallback = 0;   /* rev.5: 1 se la trasmissione in corso usa l'ultima posizione nota (senza fix) */
 static int stale_gps_position;
 static int tikk;
 static int old_min;
@@ -180,6 +181,35 @@ else                                       //if we get here, U4B is enabled
 }
 //*****************************************************************************************************************************
 
+/* rev.5: ultima cifra dei minuti e secondi per lo slot WSPR. Con un fix valido: orario del GPS,
+   come sempre. Senza fix, in fallback: orologio interno sincronizzato dall'ultima frase GPS valida. */
+static void get_slot_time(WSPRbeaconContext *pctx, int *minute_digit, int *second)
+{
+	const GPStimeContext *g = pctx->_pTX->_p_oscillator->_pGPStime;
+#if JAWBONE_FALLBACK_TX
+	if (!g->_time_data._u8_is_solution_active && fallback_tx_active()) {
+		fallback_slot_time(minute_digit, second);
+		return;
+	}
+#endif
+	*minute_digit = g->_time_data._u8_last_digit_minutes - '0';
+	*second       = g->_time_data._seconds;
+}
+
+/* rev.5: 1 se la posizione corrente e' in un quadrante vietato. Prima il controllo c'era solo nello
+   stato 50: il primo invio dopo l'accensione (stati 30, 35, 60) lo saltava. */
+static int tx_blocked_by_geofence(WSPRbeaconContext *pctx)
+{
+	const GPStimeContext *g = pctx->_pTX->_p_oscillator->_pGPStime;
+	double _geo_lat = 1e-7 * (double)g->_time_data._i64_lat_100k;
+	double _geo_lon = 1e-7 * (double)g->_time_data._i64_lon_100k;
+	if (is_position_geofenced(_geo_lat, _geo_lon)) {
+		printf("TX suppressed: restricted airspace (%s)\n", get_mh(_geo_lat, _geo_lon, 4));
+		return 1;
+	}
+	return 0;
+}
+
 int WSPRbeaconTxScheduler(WSPRbeaconContext *pctx, int verbose)   // called every half second from Main.c
 {
               	
@@ -188,6 +218,7 @@ int WSPRbeaconTxScheduler(WSPRbeaconContext *pctx, int verbose)   // called ever
 	
 	if (SEQ==10)
 	{
+		tx_is_fallback = 0;   //rev.5: il marcatore vale solo per il ciclo di trasmissione in corso
 		gpio_put(VFO_ENABLE_PIN,1);
 		gps_power_on();  // throttles CPU to 12MHz during GPS inrush, restores afterwards
 		pctx->_pTX->_p_oscillator->_pGPStime->message_count=0;
@@ -215,30 +246,39 @@ int WSPRbeaconTxScheduler(WSPRbeaconContext *pctx, int verbose)   // called ever
 			SEQ=40;
 		if (is_GPS_active==1)
 			SEQ = 35;
+#if JAWBONE_FALLBACK_TX
+		else if (first_broadcast_of_the_day && fallback_tx_active())   //rev.5: >= 3 ore senza fix e orologio interno valido
+		{
+			fallback_apply_position(pctx->_pTX->_p_oscillator->_pGPStime);
+			SEQ = 35;
+		}
+#endif
 		else if (gps_state==1) gps_state=2;  //if GPS lock had been received, but lost before time to xmit, sets "gps flakey" flag (gps_state=2)
 	}
 
 
 	if (SEQ==35)   //got GPS lock (1st xmit of day only), check if time for slot xmit
 	{
-		pctx->_txSched.led_mode = 2;
+		pctx->_txSched.led_mode = is_GPS_active ? 2 : 1;   //rev.5: in fallback il LED resta su "nessun fix"
 
-		if (gps_state==0)  //a "onsehot" when gps lock first received
+		if (gps_state==0 && is_GPS_active)  //a "onsehot" when gps lock first received (rev.5: non in fallback)
 		{
 			gps_state=1;
 			seconds_for_lock_previous=0; //since this is first lock of the day, no previous exists
 			pctx->_txSched.seconds_for_lock=absolute_time_diff_us(start_time_of_GPS_search, get_absolute_time())/1000000.0;		
 		}
 		
-		current_minute = pctx->_pTX->_p_oscillator->_pGPStime->_time_data._u8_last_digit_minutes - '0';  //convert from char to int
-		current_second = pctx->_pTX->_p_oscillator->_pGPStime->_time_data._seconds;
+		get_slot_time(pctx, &current_minute, &current_second);
 
 		if((schedule[current_minute]==1)&&(current_second==0))
 			{
+				if (tx_blocked_by_geofence(pctx)) { SEQ=30; }   //rev.5: controllo quadranti vietati anche sul primo invio
+				else {
 				pctx->_txSched.led_mode = 3;
 				first_broadcast_of_the_day=0;
 				altitude_snapshot=pctx->_pTX->_p_oscillator->_pGPStime->_altitude;     //save the value for later when used in 2nd packet
 				SEQ=60;
+				}
 			}
 			else SEQ=30;
 	}
@@ -258,6 +298,14 @@ int WSPRbeaconTxScheduler(WSPRbeaconContext *pctx, int verbose)   // called ever
 					}
 					SEQ = 50;
 		}
+#if JAWBONE_FALLBACK_TX
+		else if (fallback_tx_active())   //rev.5: >= 3 ore senza fix e orologio interno valido
+		{
+			fallback_apply_position(pctx->_pTX->_p_oscillator->_pGPStime);
+			pctx->_txSched.led_mode = 1;   //il LED resta su "nessun fix"
+			SEQ = 50;
+		}
+#endif
 		else
 		{
 			pctx->_txSched.led_mode = 1;
@@ -268,15 +316,11 @@ int WSPRbeaconTxScheduler(WSPRbeaconContext *pctx, int verbose)   // called ever
 
 	if (SEQ==50)  //if we here, gps is locked. If time for slot go to 60, otherwise jump back to 40 to keep checking for gps loss
 	{
-		current_minute = pctx->_pTX->_p_oscillator->_pGPStime->_time_data._u8_last_digit_minutes - '0';  //convert from char to int
-		current_second = pctx->_pTX->_p_oscillator->_pGPStime->_time_data._seconds;
+		get_slot_time(pctx, &current_minute, &current_second);
 		//if((schedule[current_minute]>0)&&(current_second==0))
 		  if((schedule[current_minute]==1)&&(current_second==0)) //changed so won't start xmitting until the beginning of slot 1 (in case it took more than 120 secs for lock)
 		{
-			double _geo_lat = 1e-7 * (double)pctx->_pTX->_p_oscillator->_pGPStime->_time_data._i64_lat_100k;
-			double _geo_lon = 1e-7 * (double)pctx->_pTX->_p_oscillator->_pGPStime->_time_data._i64_lon_100k;
-			if (is_position_geofenced(_geo_lat, _geo_lon)) {
-				printf("TX suppressed: restricted airspace (%s)\n", get_mh(_geo_lat, _geo_lon, 4));
+			if (tx_blocked_by_geofence(pctx)) {
 				SEQ=40;
 			} else {
 				SEQ=60;
@@ -288,7 +332,10 @@ int WSPRbeaconTxScheduler(WSPRbeaconContext *pctx, int verbose)   // called ever
 	if (SEQ==60) //GPS Off, VFO ON. also convert last known good positions to characters
 	{
 
-    char ten_char_grid[10];
+    char ten_char_grid[11];   //rev.5: era [10], ma get_mh(...,10) restituisce 10 caratteri + terminatore e snprintf(...,11,...) scriveva 1 byte oltre l'array
+
+		tx_is_fallback = (pctx->_pTX->_p_oscillator->_pGPStime->_time_data._u8_is_solution_active == 0) ? 1 : 0;   //rev.5
+		if (tx_is_fallback) printf("TX fallback: nessun fix, ultima posizione nota\n");
 
 		//the next line extracts 10 grid chars from actuall gps positions
 	snprintf(ten_char_grid,11,get_mh((1e-7 * (double)pctx->_pTX->_p_oscillator->_pGPStime->_time_data._i64_lat_100k), (1e-7 * (double)pctx->_pTX->_p_oscillator->_pGPStime->_time_data._i64_lon_100k), 10));
@@ -439,8 +486,8 @@ int WSPRbeaconCreatePacket(WSPRbeaconContext *pctx,int packet_type)  //1-6.  1: 
         uint8_t voltageNum    = ((int16_t)round(((voltage * 100) - 300) / 5) + 20) % 40;
  
 		//uint8_t speedKnotsNum = pctx->_pTX->_p_oscillator->_pGPStime->_time_data.sat_count;   //encoding # of sattelites into knots
-        uint8_t speedKnotsNum = pctx->_pTX->_p_oscillator->_pGPStime->_time_data.knots;   //Feb 2026 - going to use knots as intended
-		uint8_t gpsValidNum=1; //may 2026 removed dead-reckoning, so GPS always valid when xmitting  OLD: //gpsValidNum=1; //removed may 2026 //changed sept 27 2024. because the traquito site won't show the 6 char grid if this bit is even momentarily off. Anyway, redundant cause sat count is sent as knots
+        uint8_t speedKnotsNum = tx_is_fallback ? 0 : pctx->_pTX->_p_oscillator->_pGPStime->_time_data.knots;   //Feb 2026 - going to use knots as intended (rev.5: 0 in fallback, la velocita' e' vecchia)
+		uint8_t gpsValidNum = tx_is_fallback ? 0 : 1;   //rev.5: in fallback il bit "GPS valido" e' 0 (posizione non attuale); altrimenti resta sempre 1. Era: may 2026 removed dead-reckoning, so GPS always valid when xmitting  OLD: //gpsValidNum=1; //removed may 2026 //changed sept 27 2024. because the traquito site won't show the 6 char grid if this bit is even momentarily off. Anyway, redundant cause sat count is sent as knots
 
 		// shift inputs into a big number
         val = 0;
@@ -613,7 +660,7 @@ void WSPRbeaconDumpContext(const WSPRbeaconContext *pctx)  //called ~ every 20 s
 /// @remark It uses third-party project https://github.com/sp6q/maidenhead .
 char *WSPRbeaconGetLastQTHLocator(WSPRbeaconContext *pctx)                   //called every second or so
 {
-    char ten_char_grid[10];
+    char ten_char_grid[11];   //rev.5: era [10] (vedi lo stesso difetto nello stato 60 dello scheduler)
     double lat = 1e-7 * (double)pctx->_pTX->_p_oscillator->_pGPStime->_time_data._i64_lat_100k;  //Roman's original code used 1e-5 instead (bug)
     double lon = 1e-7 * (double)pctx->_pTX->_p_oscillator->_pGPStime->_time_data._i64_lon_100k;  //Roman's original code used 1e-5 instead (bug)
 /*    lon+=(double)0.3 + (0.03*(double)pctx->_txSched.minutes_since_boot);
