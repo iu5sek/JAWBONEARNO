@@ -663,6 +663,13 @@ void WSPRbeaconGetTxStatus(const WSPRbeaconContext *pctx, char *buf, int size) {
     snprintf(buf, size, "No TX scheduled");
 }
 
+/* 1 se e' in corso una trasmissione (stati 60 e oltre dello scheduler).
+   Usata dalla guardia missione per rimandare le scritture periodiche in flash. */
+int WSPRbeaconIsTransmitting(void)
+{
+    return SEQ >= 60;
+}
+
 uint8_t WSPRbeaconIsGPSsolutionActive(const WSPRbeaconContext *pctx)
 {
 

@@ -1015,166 +1015,98 @@ char letterize(int x) {
 	return (char) 23 + 65; /*KC3LBR 07/23/24   an alternate/redundant fix to the one below, this clamps the returned characters at 'X' or lower. The original code sometimes returned a Y for 5th or 6 char, which is invalid*/
 }
 
-/* 4-char Maidenhead squares where transmission is forbidden.
-   Each entry covers ~2deg lon x 1deg lat.  Add entries as needed.
-   Updated luglio 2026: Yemen, Corea del Nord (originali) + zone di
-   conflitto attivo (Ucraina, Russia occidentale, Sudan, Myanmar, Iran,
-   Israele/Gaza/Cisgiordania, Libano, RD Congo, Pakistan, Afghanistan,
-   Venezuela). Totale 1577 quadranti. */
+/* Quadranti Maidenhead (4 caratteri) in cui la trasmissione e' vietata.
+   GENERATO da tools/genera_quadranti_vietati.py - non modificare a mano.
+   Fonte: Natural Earth admin 0, 1:50m. Regola: paesi vietati >= 50% delle terre del
+   quadrante e >= 5% della sua superficie. Russia solo a ovest di 60E.
+   Totale 841 quadranti. */
 static const char *forbidden_grids[] = {
-    /* Yemen: 56 quadranti */
-    "LK12","LK13","LK14","LK15","LK16","LK17","LK18","LK19","LK22","LK23","LK24","LK25","LK26",
-    "LK27","LK28","LK29","LK32","LK33","LK34","LK35","LK36","LK37","LK38","LK39","LK42","LK43",
-    "LK44","LK45","LK46","LK47","LK48","LK49","LK52","LK53","LK54","LK55","LK56","LK57","LK58",
-    "LK59","LK62","LK63","LK64","LK65","LK66","LK67","LK68","LK69","LK72","LK73","LK74","LK75",
-    "LK76","LK77","LK78","LK79",
-
-    /* Corea del Nord: 24 quadranti */
-    "PM27","PM28","PM29","PM37","PM38","PM39","PM47","PM48","PM49","PM57","PM58","PM59","PN20",
-    "PN21","PN22","PN30","PN31","PN32","PN40","PN41","PN42","PN50","PN51","PN52",
-
-    /* Ucraina: 90 quadranti */
-    "KN14","KN15","KN16","KN17","KN18","KN19","KN24","KN25","KN26","KN27","KN28","KN29","KN34",
-    "KN35","KN36","KN37","KN38","KN39","KN44","KN45","KN46","KN47","KN48","KN49","KN54","KN55",
-    "KN56","KN57","KN58","KN59","KN64","KN65","KN66","KN67","KN68","KN69","KN74","KN75","KN76",
-    "KN77","KN78","KN79","KN84","KN85","KN86","KN87","KN88","KN89","KN94","KN95","KN96","KN97",
-    "KN98","KN99","KO10","KO11","KO12","KO20","KO21","KO22","KO30","KO31","KO32","KO40","KO41",
-    "KO42","KO50","KO51","KO52","KO60","KO61","KO62","KO70","KO71","KO72","KO80","KO81","KO82",
-    "KO90","KO91","KO92","LN04","LN05","LN06","LN07","LN08","LN09","LO00","LO01","LO02",
-
-    /* Russia (zona ovest/conflitto, fino agli Urali): 570 quadranti */
-    "JN91","JN92","JN93","JN94","JN95","JN96","JN97","JN98","JN99","JO90","JO91","JO92","JO93",
-    "JO94","JO95","JO96","JO97","JO98","JO99","JP90","JP91","JP92","JP93","JP94","JP95","JP96",
-    "JP97","JP98","JP99","JQ90","KN01","KN02","KN03","KN04","KN05","KN06","KN07","KN08","KN09",
-    "KN11","KN12","KN13","KN21","KN22","KN23","KN31","KN32","KN33","KN41","KN42","KN43","KN51",
-    "KN52","KN53","KN61","KN62","KN63","KN71","KN72","KN73","KN81","KN82","KN83","KN91","KN92",
-    "KN93","KO00","KO01","KO02","KO03","KO04","KO05","KO06","KO07","KO08","KO09","KO13","KO14",
-    "KO15","KO16","KO17","KO18","KO19","KO23","KO24","KO25","KO26","KO27","KO28","KO29","KO33",
-    "KO34","KO35","KO36","KO37","KO38","KO39","KO43","KO44","KO45","KO46","KO47","KO48","KO49",
-    "KO53","KO54","KO55","KO56","KO57","KO58","KO59","KO63","KO64","KO65","KO66","KO67","KO68",
-    "KO69","KO73","KO74","KO75","KO76","KO77","KO78","KO79","KO83","KO84","KO85","KO86","KO87",
-    "KO88","KO89","KO93","KO94","KO95","KO96","KO97","KO98","KO99","KP00","KP01","KP02","KP03",
-    "KP04","KP05","KP06","KP07","KP08","KP09","KP10","KP11","KP12","KP13","KP14","KP15","KP16",
-    "KP17","KP18","KP19","KP20","KP21","KP22","KP23","KP24","KP25","KP26","KP27","KP28","KP29",
-    "KP30","KP31","KP32","KP33","KP34","KP35","KP36","KP37","KP38","KP39","KP40","KP41","KP42",
-    "KP43","KP44","KP45","KP46","KP47","KP48","KP49","KP50","KP51","KP52","KP53","KP54","KP55",
-    "KP56","KP57","KP58","KP59","KP60","KP61","KP62","KP63","KP64","KP65","KP66","KP67","KP68",
-    "KP69","KP70","KP71","KP72","KP73","KP74","KP75","KP76","KP77","KP78","KP79","KP80","KP81",
-    "KP82","KP83","KP84","KP85","KP86","KP87","KP88","KP89","KP90","KP91","KP92","KP93","KP94",
-    "KP95","KP96","KP97","KP98","KP99","KQ00","KQ10","KQ20","KQ30","KQ40","KQ50","KQ60","KQ70",
-    "KQ80","KQ90","LN01","LN02","LN03","LN11","LN12","LN13","LN14","LN15","LN16","LN17","LN18",
-    "LN19","LN21","LN22","LN23","LN24","LN25","LN26","LN27","LN28","LN29","LN31","LN32","LN33",
-    "LN34","LN35","LN36","LN37","LN38","LN39","LN41","LN42","LN43","LN44","LN45","LN46","LN47",
-    "LN48","LN49","LN51","LN52","LN53","LN54","LN55","LN56","LN57","LN58","LN59","LN61","LN62",
-    "LN63","LN64","LN65","LN66","LN67","LN68","LN69","LN71","LN72","LN73","LN74","LN75","LN76",
-    "LN77","LN78","LN79","LN81","LN82","LN83","LN84","LN85","LN86","LN87","LN88","LN89","LN91",
-    "LN92","LN93","LN94","LN95","LN96","LN97","LN98","LN99","LO03","LO04","LO05","LO06","LO07",
-    "LO08","LO09","LO10","LO11","LO12","LO13","LO14","LO15","LO16","LO17","LO18","LO19","LO20",
-    "LO21","LO22","LO23","LO24","LO25","LO26","LO27","LO28","LO29","LO30","LO31","LO32","LO33",
-    "LO34","LO35","LO36","LO37","LO38","LO39","LO40","LO41","LO42","LO43","LO44","LO45","LO46",
-    "LO47","LO48","LO49","LO50","LO51","LO52","LO53","LO54","LO55","LO56","LO57","LO58","LO59",
-    "LO60","LO61","LO62","LO63","LO64","LO65","LO66","LO67","LO68","LO69","LO70","LO71","LO72",
-    "LO73","LO74","LO75","LO76","LO77","LO78","LO79","LO80","LO81","LO82","LO83","LO84","LO85",
-    "LO86","LO87","LO88","LO89","LO90","LO91","LO92","LO93","LO94","LO95","LO96","LO97","LO98",
-    "LO99","LP00","LP01","LP02","LP03","LP04","LP05","LP06","LP07","LP08","LP09","LP10","LP11",
-    "LP12","LP13","LP14","LP15","LP16","LP17","LP18","LP19","LP20","LP21","LP22","LP23","LP24",
-    "LP25","LP26","LP27","LP28","LP29","LP30","LP31","LP32","LP33","LP34","LP35","LP36","LP37",
-    "LP38","LP39","LP40","LP41","LP42","LP43","LP44","LP45","LP46","LP47","LP48","LP49","LP50",
-    "LP51","LP52","LP53","LP54","LP55","LP56","LP57","LP58","LP59","LP60","LP61","LP62","LP63",
-    "LP64","LP65","LP66","LP67","LP68","LP69","LP70","LP71","LP72","LP73","LP74","LP75","LP76",
-    "LP77","LP78","LP79","LP80","LP81","LP82","LP83","LP84","LP85","LP86","LP87","LP88","LP89",
-    "LP90","LP91","LP92","LP93","LP94","LP95","LP96","LP97","LP98","LP99","LQ00","LQ10","LQ20",
-    "LQ30","LQ40","LQ50","LQ60","LQ70","LQ80","LQ90","MN01","MN02","MN03","MN04","MN05","MN06",
-    "MN07","MN08","MN09","MO00","MO01","MO02","MO03","MO04","MO05","MO06","MO07","MO08","MO09",
-    "MP00","MP01","MP02","MP03","MP04","MP05","MP06","MP07","MP08","MP09","MQ00",
-
-    /* Sudan: 150 quadranti */
-    "KJ08","KJ09","KJ18","KJ19","KJ28","KJ29","KJ38","KJ39","KJ48","KJ49","KJ58","KJ59","KJ68",
-    "KJ69","KJ78","KJ79","KJ88","KJ89","KJ98","KJ99","KK00","KK01","KK02","KK03","KK04","KK05",
-    "KK06","KK07","KK08","KK09","KK10","KK11","KK12","KK13","KK14","KK15","KK16","KK17","KK18",
-    "KK19","KK20","KK21","KK22","KK23","KK24","KK25","KK26","KK27","KK28","KK29","KK30","KK31",
-    "KK32","KK33","KK34","KK35","KK36","KK37","KK38","KK39","KK40","KK41","KK42","KK43","KK44",
-    "KK45","KK46","KK47","KK48","KK49","KK50","KK51","KK52","KK53","KK54","KK55","KK56","KK57",
-    "KK58","KK59","KK60","KK61","KK62","KK63","KK64","KK65","KK66","KK67","KK68","KK69","KK70",
-    "KK71","KK72","KK73","KK74","KK75","KK76","KK77","KK78","KK79","KK80","KK81","KK82","KK83",
-    "KK84","KK85","KK86","KK87","KK88","KK89","KK90","KK91","KK92","KK93","KK94","KK95","KK96",
-    "KK97","KK98","KK99","KL00","KL01","KL02","KL10","KL11","KL12","KL20","KL21","KL22","KL30",
-    "KL31","KL32","KL40","KL41","KL42","KL50","KL51","KL52","KL60","KL61","KL62","KL70","KL71",
-    "KL72","KL80","KL81","KL82","KL90","KL91","KL92",
-
-    /* Myanmar: 100 quadranti */
-    "NJ69","NJ79","NJ89","NJ99","NK60","NK61","NK62","NK63","NK64","NK65","NK66","NK67","NK68",
-    "NK69","NK70","NK71","NK72","NK73","NK74","NK75","NK76","NK77","NK78","NK79","NK80","NK81",
-    "NK82","NK83","NK84","NK85","NK86","NK87","NK88","NK89","NK90","NK91","NK92","NK93","NK94",
-    "NK95","NK96","NK97","NK98","NK99","NL60","NL61","NL62","NL63","NL64","NL65","NL66","NL67",
-    "NL68","NL70","NL71","NL72","NL73","NL74","NL75","NL76","NL77","NL78","NL80","NL81","NL82",
-    "NL83","NL84","NL85","NL86","NL87","NL88","NL90","NL91","NL92","NL93","NL94","NL95","NL96",
-    "NL97","NL98","OJ09","OK00","OK01","OK02","OK03","OK04","OK05","OK06","OK07","OK08","OK09",
-    "OL00","OL01","OL02","OL03","OL04","OL05","OL06","OL07","OL08",
-
-    /* Iran: 160 quadranti */
-    "LL25","LL26","LL27","LL28","LL29","LL35","LL36","LL37","LL38","LL39","LL45","LL46","LL47",
-    "LL48","LL49","LL55","LL56","LL57","LL58","LL59","LL65","LL66","LL67","LL68","LL69","LL75",
-    "LL76","LL77","LL78","LL79","LL85","LL86","LL87","LL88","LL89","LL95","LL96","LL97","LL98",
-    "LL99","LM20","LM21","LM22","LM23","LM24","LM25","LM26","LM27","LM28","LM29","LM30","LM31",
-    "LM32","LM33","LM34","LM35","LM36","LM37","LM38","LM39","LM40","LM41","LM42","LM43","LM44",
-    "LM45","LM46","LM47","LM48","LM49","LM50","LM51","LM52","LM53","LM54","LM55","LM56","LM57",
-    "LM58","LM59","LM60","LM61","LM62","LM63","LM64","LM65","LM66","LM67","LM68","LM69","LM70",
-    "LM71","LM72","LM73","LM74","LM75","LM76","LM77","LM78","LM79","LM80","LM81","LM82","LM83",
-    "LM84","LM85","LM86","LM87","LM88","LM89","LM90","LM91","LM92","LM93","LM94","LM95","LM96",
-    "LM97","LM98","LM99","LN20","LN30","LN40","LN50","LN60","LN70","LN80","LN90","ML05","ML06",
-    "ML07","ML08","ML09","ML15","ML16","ML17","ML18","ML19","MM00","MM01","MM02","MM03","MM04",
-    "MM05","MM06","MM07","MM08","MM09","MM10","MM11","MM12","MM13","MM14","MM15","MM16","MM17",
-    "MM18","MM19","MN00","MN10",
-
-    /* Israele/Gaza/Cisgiordania: 5 quadranti */
-    "KL79","KM70","KM71","KM72","KM73",
-
-    /* Libano: 3 quadranti */
-    "KM74","KM83","KM84",
-
-    /* RD Congo: 200 quadranti */
-    "JH66","JH67","JH68","JH69","JH76","JH77","JH78","JH79","JH86","JH87","JH88","JH89","JH96",
-    "JH97","JH98","JH99","JI60","JI61","JI62","JI63","JI64","JI65","JI66","JI67","JI68","JI69",
-    "JI70","JI71","JI72","JI73","JI74","JI75","JI76","JI77","JI78","JI79","JI80","JI81","JI82",
-    "JI83","JI84","JI85","JI86","JI87","JI88","JI89","JI90","JI91","JI92","JI93","JI94","JI95",
-    "JI96","JI97","JI98","JI99","JJ60","JJ61","JJ62","JJ63","JJ64","JJ65","JJ70","JJ71","JJ72",
-    "JJ73","JJ74","JJ75","JJ80","JJ81","JJ82","JJ83","JJ84","JJ85","JJ90","JJ91","JJ92","JJ93",
-    "JJ94","JJ95","KH06","KH07","KH08","KH09","KH16","KH17","KH18","KH19","KH26","KH27","KH28",
-    "KH29","KH36","KH37","KH38","KH39","KH46","KH47","KH48","KH49","KH56","KH57","KH58","KH59",
-    "KI00","KI01","KI02","KI03","KI04","KI05","KI06","KI07","KI08","KI09","KI10","KI11","KI12",
-    "KI13","KI14","KI15","KI16","KI17","KI18","KI19","KI20","KI21","KI22","KI23","KI24","KI25",
-    "KI26","KI27","KI28","KI29","KI30","KI31","KI32","KI33","KI34","KI35","KI36","KI37","KI38",
-    "KI39","KI40","KI41","KI42","KI43","KI44","KI45","KI46","KI47","KI48","KI49","KI50","KI51",
-    "KI52","KI53","KI54","KI55","KI56","KI57","KI58","KI59","KJ00","KJ01","KJ02","KJ03","KJ04",
-    "KJ05","KJ10","KJ11","KJ12","KJ13","KJ14","KJ15","KJ20","KJ21","KJ22","KJ23","KJ24","KJ25",
-    "KJ30","KJ31","KJ32","KJ33","KJ34","KJ35","KJ40","KJ41","KJ42","KJ43","KJ44","KJ45","KJ50",
-    "KJ51","KJ52","KJ53","KJ54","KJ55",
-
-    /* Pakistan: 109 quadranti */
-    "ML03","ML04","ML13","ML14","ML23","ML24","ML25","ML26","ML27","ML28","ML29","ML33","ML34",
-    "ML35","ML36","ML37","ML38","ML39","ML43","ML44","ML45","ML46","ML47","ML48","ML49","ML53",
-    "ML54","ML55","ML56","ML57","ML58","ML59","ML63","ML64","ML65","ML66","ML67","ML68","ML69",
-    "ML73","ML74","ML75","ML76","ML77","ML78","ML79","ML83","ML84","ML85","ML86","ML87","ML88",
-    "ML89","MM20","MM21","MM22","MM23","MM24","MM25","MM26","MM27","MM30","MM31","MM32","MM33",
-    "MM34","MM35","MM36","MM37","MM40","MM41","MM42","MM43","MM44","MM45","MM46","MM47","MM50",
-    "MM51","MM52","MM53","MM54","MM55","MM56","MM57","MM60","MM61","MM62","MM63","MM64","MM65",
-    "MM66","MM67","MM70","MM71","MM72","MM73","MM74","MM75","MM76","MM77","MM80","MM81","MM82",
-    "MM83","MM84","MM85","MM86","MM87",
-
-    /* Afghanistan: 6 quadranti */
-    "MM28","MM38","MM48","MM58","MM68","MM78",
-
-    /* Venezuela: 104 quadranti */
-    "FJ30","FJ31","FJ32","FJ33","FJ34","FJ35","FJ36","FJ37","FJ38","FJ39","FJ40","FJ41","FJ42",
-    "FJ43","FJ44","FJ45","FJ46","FJ47","FJ48","FJ49","FJ50","FJ51","FJ52","FJ53","FJ54","FJ55",
-    "FJ56","FJ57","FJ58","FJ59","FJ60","FJ61","FJ62","FJ63","FJ64","FJ65","FJ66","FJ67","FJ68",
-    "FJ69","FJ70","FJ71","FJ72","FJ73","FJ74","FJ75","FJ76","FJ77","FJ78","FJ79","FJ80","FJ81",
-    "FJ82","FJ83","FJ84","FJ85","FJ86","FJ87","FJ88","FJ89","FJ90","FJ91","FJ92","FJ93","FJ94",
-    "FJ95","FJ96","FJ97","FJ98","FJ99","FK30","FK31","FK32","FK40","FK41","FK42","FK50","FK51",
-    "FK52","FK60","FK61","FK62","FK70","FK71","FK72","FK80","FK81","FK82","FK90","FK91","FK92",
-    "GJ00","GJ01","GJ02","GJ03","GJ04","GJ05","GJ06","GJ07","GJ08","GJ09","GK00","GK01","GK02",
-
+    /* Yemen: 23 */
+    "LK13","LK14","LK15","LK16","LK22","LK23","LK24","LK25","LK26","LK33","LK34","LK35","LK36",
+    "LK44","LK45","LK46","LK47","LK55","LK56","LK57","LK58","LK62","LK66",
+    /* Corea del Nord: 9 */
+    "PM27","PM28","PM29","PM38","PM39","PN30","PN40","PN41","PN52",
+    /* Ucraina: 37 */
+    "KN18","KN19","KN28","KN29","KN38","KN39","KN48","KN49","KN56","KN57","KN58","KN59","KN66",
+    "KN67","KN68","KN69","KN76","KN77","KN78","KN79","KN86","KN87","KN88","KN89","KN98","KN99",
+    "KO20","KO21","KO30","KO31","KO40","KO41","KO50","KO51","KO60","KO61","KO70",
+    /* Russia (ovest di 60E): 365 */
+    "AP05","AP06","AP07","AP08","AP15","AP16","AP17","AP18","AP24","AP25","AP26","AP27","AP34",
+    "AP35","AP36","AP37","AP45","AP46","AQ01","AQ11","KN64","KN65","KN74","KN75","KN84","KN85",
+    "KN93","KN94","KN95","KN96","KN97","KO04","KO46","KO47","KO48","KO49","KO55","KO56","KO57",
+    "KO58","KO59","KO62","KO63","KO64","KO65","KO66","KO67","KO68","KO69","KO71","KO72","KO73",
+    "KO74","KO75","KO76","KO77","KO78","KO79","KO80","KO81","KO82","KO83","KO84","KO85","KO86",
+    "KO87","KO88","KO89","KO90","KO91","KO92","KO93","KO94","KO95","KO96","KO97","KO98","KO99",
+    "KP40","KP48","KP50","KP51","KP53","KP54","KP55","KP56","KP57","KP58","KP59","KP60","KP61",
+    "KP62","KP63","KP64","KP65","KP66","KP67","KP68","KP69","KP70","KP71","KP72","KP73","KP74",
+    "KP75","KP76","KP77","KP78","KP79","KP80","KP81","KP82","KP83","KP84","KP85","KP86","KP87",
+    "KP88","KP90","KP91","KP92","KP93","KP94","KP96","KP97","KP98","LN03","LN04","LN05","LN06",
+    "LN07","LN08","LN09","LN13","LN14","LN15","LN16","LN17","LN18","LN19","LN23","LN24","LN25",
+    "LN26","LN27","LN28","LN29","LN32","LN33","LN34","LN35","LN36","LN37","LN45","LN46","LO00",
+    "LO01","LO02","LO03","LO04","LO05","LO06","LO07","LO08","LO09","LO10","LO11","LO12","LO13",
+    "LO14","LO15","LO16","LO17","LO18","LO19","LO20","LO21","LO22","LO23","LO24","LO25","LO26",
+    "LO27","LO28","LO29","LO30","LO31","LO32","LO33","LO34","LO35","LO36","LO37","LO38","LO39",
+    "LO41","LO42","LO43","LO44","LO45","LO46","LO47","LO48","LO49","LO52","LO53","LO54","LO55",
+    "LO56","LO57","LO58","LO59","LO61","LO62","LO63","LO64","LO65","LO66","LO67","LO68","LO69",
+    "LO71","LO72","LO73","LO74","LO75","LO76","LO77","LO78","LO79","LO81","LO82","LO83","LO84",
+    "LO85","LO86","LO87","LO88","LO89","LO91","LO92","LO93","LO94","LO95","LO96","LO97","LO98",
+    "LO99","LP00","LP01","LP02","LP03","LP04","LP05","LP06","LP07","LP10","LP11","LP12","LP13",
+    "LP14","LP15","LP16","LP20","LP21","LP22","LP23","LP24","LP25","LP26","LP27","LP28","LP30",
+    "LP31","LP32","LP33","LP34","LP35","LP36","LP37","LP38","LP40","LP41","LP42","LP43","LP44",
+    "LP45","LP46","LP47","LP48","LP49","LP50","LP51","LP52","LP53","LP54","LP55","LP56","LP57",
+    "LP58","LP60","LP61","LP62","LP63","LP64","LP65","LP66","LP67","LP68","LP70","LP71","LP72",
+    "LP73","LP74","LP75","LP76","LP77","LP78","LP80","LP81","LP82","LP83","LP84","LP85","LP86",
+    "LP87","LP88","LP90","LP91","LP92","LP93","LP94","LP95","LP96","LP97","LP98","LP99","LQ51",
+    "LQ61","LQ62","LQ63","LQ70","LQ71","LQ72","LQ73","LQ74","LQ80","LQ81","LQ83","LQ84","LQ85",
+    "LQ90","LQ94","LQ95","LR20","LR30","LR40","LR50","LR60","LR70","LR71","LR80","LR81","LR90",
+    "LR91",
+    /* Sudan: 80 */
+    "KK11","KK12","KK13","KK14","KK20","KK21","KK22","KK23","KK24","KK25","KK26","KK27","KK28",
+    "KK29","KK30","KK31","KK32","KK33","KK34","KK35","KK36","KK37","KK38","KK39","KK40","KK41",
+    "KK42","KK43","KK44","KK45","KK46","KK47","KK48","KK49","KK50","KK51","KK52","KK53","KK54",
+    "KK55","KK56","KK57","KK58","KK59","KK61","KK62","KK63","KK64","KK65","KK66","KK67","KK68",
+    "KK69","KK71","KK72","KK73","KK74","KK75","KK76","KK77","KK78","KK79","KK87","KK88","KK89",
+    "KK98","KL20","KL21","KL30","KL31","KL40","KL41","KL50","KL51","KL60","KL61","KL70","KL71",
+    "KL80","KL81",
+    /* Myanmar: 32 */
+    "NK69","NK75","NK76","NK77","NK78","NK79","NK85","NK86","NK87","NK88","NK89","NK91","NK92",
+    "NL60","NL61","NL70","NL71","NL72","NL73","NL74","NL75","NL80","NL81","NL82","NL83","NL84",
+    "NL85","NL86","NL87","NL90","NL91","NL92",
+    /* Iran: 82 */
+    "LL58","LL59","LL66","LL67","LL68","LL69","LL76","LL77","LL78","LL79","LL86","LL87","LL88",
+    "LL89","LL95","LL96","LL97","LL98","LL99","LM27","LM28","LM33","LM34","LM35","LM36","LM37",
+    "LM38","LM40","LM41","LM42","LM43","LM44","LM45","LM46","LM47","LM48","LM50","LM51","LM52",
+    "LM53","LM54","LM55","LM56","LM57","LM60","LM61","LM62","LM63","LM64","LM65","LM66","LM70",
+    "LM71","LM72","LM73","LM74","LM75","LM76","LM77","LM80","LM81","LM82","LM83","LM84","LM85",
+    "LM86","LM87","LM90","LM91","LM92","LM93","LM94","LM95","LM96","ML05","ML06","ML07","ML08",
+    "ML09","MM00","MM01","MM05",
+    /* Israele: 2 */
+    "KM71","KM72",
+    /* Libano: 2 */
+    "KM73","KM74",
+    /* RD Congo: 96 */
+    "JI64","JI74","JI75","JI83","JI84","JI85","JI86","JI87","JI88","JI92","JI93","JI94","JI95",
+    "JI96","JI97","JI98","JI99","JJ90","JJ91","JJ92","JJ93","JJ94","KH19","KH29","KH38","KH39",
+    "KH47","KI03","KI04","KI05","KI06","KI07","KI08","KI09","KI10","KI11","KI12","KI13","KI14",
+    "KI15","KI16","KI17","KI18","KI19","KI20","KI21","KI22","KI23","KI24","KI25","KI26","KI27",
+    "KI28","KI29","KI30","KI31","KI32","KI33","KI34","KI35","KI36","KI37","KI38","KI39","KI41",
+    "KI42","KI43","KI44","KI45","KI46","KI47","KI48","KI49","KJ00","KJ01","KJ02","KJ03","KJ10",
+    "KJ11","KJ12","KJ13","KJ14","KJ20","KJ21","KJ22","KJ23","KJ24","KJ30","KJ31","KJ32","KJ33",
+    "KJ34","KJ40","KJ41","KJ42","KJ43",
+    /* Pakistan: 40 */
+    "ML15","ML16","ML17","ML18","ML25","ML26","ML27","ML28","ML29","ML34","ML35","ML36","ML37",
+    "ML38","ML39","ML44","ML45","ML46","ML47","ML48","ML49","ML58","ML59","ML69","MM30","MM40",
+    "MM41","MM50","MM51","MM52","MM53","MM60","MM61","MM62","MM63","MM64","MM65","MM66","MM75",
+    "MM76",
+    /* Afghanistan: 32 */
+    "ML19","MM02","MM03","MM04","MM10","MM11","MM12","MM13","MM14","MM15","MM20","MM21","MM22",
+    "MM23","MM24","MM25","MM26","MM31","MM32","MM33","MM34","MM35","MM36","MM42","MM43","MM44",
+    "MM45","MM46","MM54","MM55","MM56","MM57",
+    /* Venezuela: 41 */
+    "FJ39","FJ47","FJ48","FJ49","FJ56","FJ57","FJ58","FJ59","FJ62","FJ63","FJ64","FJ65","FJ66",
+    "FJ67","FJ68","FJ69","FJ71","FJ72","FJ73","FJ74","FJ75","FJ76","FJ77","FJ78","FJ79","FJ84",
+    "FJ85","FJ86","FJ87","FJ88","FJ89","FJ97","FJ98","FJ99","FK40","FK41","FK50","FK51","FK60",
+    "FK70","FK80",
     NULL
 };
 

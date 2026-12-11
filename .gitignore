@@ -9,3 +9,5 @@ build/
 *.map
 .vscode/
 build/
+test/test_guardia
+test/mission_block.inc

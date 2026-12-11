@@ -365,6 +365,7 @@ void misc_dump(const WSPRbeaconContext *pctx);
 char *WSPRbeaconGetLastQTHLocator(WSPRbeaconContext *pctx);
 void WSPRbeaconGetTxStatus(const WSPRbeaconContext *pctx, char *buf, int size);
 uint8_t WSPRbeaconIsGPSsolutionActive(const WSPRbeaconContext *pctx);
+int WSPRbeaconIsTransmitting(void);   /* 1 durante una trasmissione WSPR (SEQ >= 60) */
 void encode_telen(uint32_t telen_val1,uint32_t telen_val2,char * telen_chars,uint8_t * telen_power, uint8_t packet_type);  
 void encode_telen2(uint32_t telen_val1,uint32_t telen_val2,char * telen_chars,uint8_t * telen_power, uint8_t packet_type);  
 void telem_add_values_to_Big64(int slot, WSPRbeaconContext *c); 
