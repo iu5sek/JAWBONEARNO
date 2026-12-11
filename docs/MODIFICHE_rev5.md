@@ -28,7 +28,9 @@ spento a ogni trasmissione, quindi si usa un orologio interno:
   trasmettere subito, ma senza orario affidabile non si può). `-DFALLBACK_TRUST_GPS_TIME_AT_BOOT=1`
   accetta anche un orario GPS senza fix dopo il riavvio: va bene solo se il tuo modulo lo fornisce in modo affidabile.
 
-**Opzioni di compilazione** (esempio: `cmake .. -DCMAKE_C_FLAGS="-DFALLBACK_NOFIX_MIN=10"`)
+**Opzioni di compilazione** (esempio: `CFLAGS="-DFALLBACK_NOFIX_MIN=10" cmake ..`).
+Passale con la variabile d'ambiente `CFLAGS`, **non** con `-DCMAKE_C_FLAGS=...`: quest'ultima sostituisce i parametri del processore dell'SDK e la compilazione fallisce ("selected processor does not support ... PRIMASK").
+Compila il banco in una cartella separata, ad esempio `CFLAGS="-DFALLBACK_NOFIX_MIN=10" cmake -S . -B ~/build_banco && cmake --build ~/build_banco -j4`.
 
 | Opzione | Predefinito | Uso |
 |---|---|---|
